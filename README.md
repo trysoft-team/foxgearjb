@@ -8,8 +8,11 @@ URL in the PS5 browser.
 - `elfldr.elf` must stay at the site root (fetched by the native stage).
 - After jailbreak success, `src/main.js` loads `pldmgr.elf` from the site root
   via `GET http://127.0.0.1:9021/?uri=<site-url>/pldmgr.elf` so Payload Manager
-  starts automatically. If the browser blocks the loopback HTTP request (mixed
-  content), send `pldmgr.elf` manually to port 9021 on the PS5:
+  starts automatically. If WebKit blocks that loopback XHR (mixed content /
+  local network access), the page shows a **tap here to load pldmgr.elf** link:
+  tapping it navigates to the same elfldr request, which WebKit allows because
+  it is a navigation rather than a subresource request. As a last resort, send
+  `pldmgr.elf` manually to port 9021 on the PS5:
 
   ```
   python3 payload_sender.py 127.0.0.1 9021 pldmgr.elf      # on-console

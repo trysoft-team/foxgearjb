@@ -235,6 +235,17 @@ function elfldr_get(url, timeout_ms) {
   });
 }
 
+function elfldr_url(host, payloadUrl) {
+  return `http://${host}:${ELFLDR_PORT}/?uri=${encodeURIComponent(payloadUrl)}`;
+}
+
+function on_payload_manager_sent(how) {
+  logger.info(`Payload Manager: pldmgr.elf handed to elfldr (${how})`);
+  logger.info(`Payload Manager dashboard: http://127.0.0.1:${PLDMGR_MENU_PORT}`);
+  set_status('Jailbroken \u00b7 Payload Manager');
+  show_pldmgr_link(false);
+}
+
 async function launch_payload_manager() {
   const payloadUrl = pldmgr_elf_url();
   if (!payloadUrl) {
@@ -242,21 +253,17 @@ async function launch_payload_manager() {
     return;
   }
 
-  // Static host (GitHub Pages): ask elfldr on loopback directly. elfldr may
-  // still be binding 9021 right after the native stage returns, so retry across
-  // both loopback names. Failures are advisory: [!] does not trip the restart
-  // banner or mark the chain failed.
-  const deadline = Date.now() + 10000;
+  // First try a loopback XHR (elfldr answers GET /?uri= with 200 + CORS *).
+  // elfldr may still be binding 9021 right after the native stage returns, so
+  // retry across both loopback names. Failures are advisory: [!] does not trip
+  // the restart banner or mark the chain failed.
+  const deadline = Date.now() + 8000;
   let lastError = 'no response';
   while (Date.now() < deadline) {
     for (const host of ELFLDR_HOSTS) {
-      const url = `http://${host}:${ELFLDR_PORT}/?uri=${encodeURIComponent(payloadUrl)}`;
       try {
-        if (await elfldr_get(url, 1500)) {
-          logger.info(`Payload Manager: sent pldmgr.elf to elfldr at ${host}:${ELFLDR_PORT}`);
-          logger.info(`Payload Manager dashboard: http://127.0.0.1:${PLDMGR_MENU_PORT}`);
-          set_status('Jailbroken \u00b7 Payload Manager');
-          show_pldmgr_link();
+        if (await elfldr_get(elfldr_url(host, payloadUrl), 1500)) {
+          on_payload_manager_sent(`xhr ${host}:${ELFLDR_PORT}`);
           return;
         }
       } catch (e) {
@@ -265,16 +272,29 @@ async function launch_payload_manager() {
     }
     await new Promise((resolve) => setTimeout(resolve, 400));
   }
-  logger.log('[!]', `Payload Manager: could not reach elfldr on 127.0.0.1:${ELFLDR_PORT} (${lastError}).`);
-  logger.log('[!]', 'Send pldmgr.elf manually: python3 payload_sender.py 127.0.0.1 9021 pldmgr.elf');
+
+  // Hosted on a static server (GitHub Pages): WebKit may block the loopback
+  // XHR as mixed content / local network access. A link navigation is not a
+  // subresource request, so it is allowed; tapping it makes elfldr fetch
+  // pldmgr.elf from this host and launch it. Keep the page (and its dashboard
+  // link) alive by opening the elfldr request in a new tab.
+  logger.log('[!]', `Payload Manager: loopback request blocked (${lastError}).`);
+  logger.log('[!]', 'Payload Manager: tap the link below to load it.');
+  show_pldmgr_link(true, elfldr_url('127.0.0.1', payloadUrl));
 }
 
-function show_pldmgr_link() {
+function show_pldmgr_link(needsTap, requestUrl) {
   try {
     const el = document.getElementById('pldmgr-link');
     if (!el) return;
-    el.innerHTML =
-      `Payload Manager: <a href="http://127.0.0.1:${PLDMGR_MENU_PORT}" target="_blank" rel="noopener">http://127.0.0.1:${PLDMGR_MENU_PORT}</a>`;
+    const dash =
+      `dashboard: <a href="http://127.0.0.1:${PLDMGR_MENU_PORT}" target="_blank" rel="noopener">http://127.0.0.1:${PLDMGR_MENU_PORT}</a>`;
+    if (needsTap && requestUrl) {
+      el.innerHTML =
+        `Payload Manager: <a href="${requestUrl}" target="_blank" rel="noopener">tap here to load pldmgr.elf</a> &middot; ${dash}`;
+    } else {
+      el.innerHTML = `Payload Manager: ${dash}`;
+    }
     el.hidden = false;
   } catch (ignore) {}
 }
