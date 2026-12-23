@@ -1,0 +1,283 @@
+//#region Errors
+window.onerror = function (message, source, line, column, error) {
+  let msg = message;
+
+  if (error && error.stack) {
+    msg += `\n${error.stack}`;
+  } else {
+    msg += `\n@${source}:${line}:${column}`;
+  }
+
+  logger.error(msg);
+  return true;
+};
+
+window.onunhandledrejection = function (event) {
+  const err = event.reason;
+
+  let msg = err && err.message ? err.message : String(err);
+
+  if (err && err.stack) {
+    msg += `\n${err.stack}`;
+  }
+
+  logger.error(msg);
+};
+//#endregion
+
+//#region Loader
+const LOAD_TIMEOUT_MS = 15000;
+const CACHE_TAG = String(Date.now());
+
+function load_script(src) {
+  return new Promise((resolve, reject) => {
+    const script = document.createElement('script');
+    const timer = setTimeout(() => {
+      cleanup();
+      reject(new Error(`Timeout loading script: ${src}`));
+    }, LOAD_TIMEOUT_MS);
+
+    function cleanup() {
+      clearTimeout(timer);
+      script.onload = null;
+      script.onerror = null;
+      script.remove();
+    }
+
+    script.src = src.includes('?') ? src : `${src}?v=${CACHE_TAG}`;
+    script.onload = () => {
+      cleanup();
+      resolve();
+    };
+    script.onerror = () => {
+      cleanup();
+      reject(new Error(`Failed to load script: ${src}`));
+    };
+
+    document.head.appendChild(script);
+  });
+}
+//#endregion
+
+//#region Bootstrap
+async function main() {
+  await load_script('src/core.js');
+  logger.init();
+
+  version.init();
+
+  await load_script('src/firmware/supported.js');
+
+  if (version.console !== 5) throw new Error(`Unsupported console ${version.console}`);
+
+  // Autodetect firmware, show it under the brand, and gate on the supported list.
+  const fw_supported =
+    typeof SUPPORTED_FIRMWARES !== 'undefined' && SUPPORTED_FIRMWARES.indexOf(FW_VERSION) !== -1;
+  show_firmware(FW_VERSION, fw_supported);
+
+  if (!fw_supported) {
+    const list =
+      typeof SUPPORTED_FIRMWARES !== 'undefined' ? SUPPORTED_FIRMWARES.join(', ') : '(none)';
+    logger.info(`Firmware ${FW_VERSION} is not supported by Fox Gear.`);
+    logger.info(`Supported firmwares: ${list}.`);
+    set_status('Unsupported firmware');
+    return;
+  }
+
+  logger.info(`Detected PS5 firmware ${FW_VERSION} — supported.`);
+
+  await load_script(`src/firmware/offsets/${FW_VERSION}.js`);
+  if (typeof OFFSETS === 'undefined' || OFFSETS.firmware !== FW_VERSION) {
+    throw new Error(`Offsets do not match firmware ${FW_VERSION}`);
+  }
+  if (OFFSETS.calibrated === false) {
+    logger.info(`offsets: placeholder values for ${FW_VERSION}`);
+  }
+  await load_script(`src/firmware/calibration/${FW_VERSION}.js`);
+  if (typeof GEOMETRY === 'undefined' || GEOMETRY.firmware !== FW_VERSION) {
+    throw new Error(`Calibration does not match firmware ${FW_VERSION}`);
+  }
+  if (!GEOMETRY.calibrated) {
+    logger.info(`geometry: placeholder values for ${FW_VERSION}`);
+  }
+  await load_script('src/firmware/impl.js');
+  await load_script('src/webkit/arw.js');
+  // Ask for OS notification permission before the ELF loads, so the completion
+  // notice can fire at the end without a prompt interrupting the finish.
+  request_notify_permission();
+  const bootScript = /(?:\?|&)(?:full|debug|slow)=1\b/.test(window.location.search)
+ ? 'src/native/boot.original.js'
+ : 'src/native/boot.fast.js';
+ await load_script(bootScript);
+  await load_script('src/native/rop.js');
+  await load_script('src/native/call.js');
+  await load_script('src/native/arena.js');
+  await load_script('src/userland.js');
+  await load_script('src/webkit/fontranges-entry.js');
+
+  if (typeof progress !== 'undefined') progress.start();
+  const result = await fontranges_main();
+
+  if (!result.ok) {
+    logger.error(`verdict: ${result.verdict}`);
+    return;
+  }
+
+  show_success();
+  logger.info(`pid = ${result.verdict}`);
+  try {
+    await launch_payload_manager();
+  } catch (e) {
+    logger.log('[!]', `Payload Manager: ${e && e.message ? e.message : String(e)}`);
+  }
+}
+//#endregion
+
+//#region Firmware UI
+// Shows the autodetected firmware under the brand line and colours it by support.
+function show_firmware(fw, supported) {
+  try {
+    const el = document.getElementById('fw-detect');
+    if (!el) return;
+    el.textContent = `PS5 firmware ${fw} — ${supported ? 'supported' : 'not supported'}`;
+    el.classList.remove('fw-ok', 'fw-bad');
+    el.classList.add(supported ? 'fw-ok' : 'fw-bad');
+    el.hidden = false;
+    // Light up the chip matching the console's actual firmware.
+    const chip = document.querySelector('.fw-chip[data-fw="' + fw + '"]');
+    if (chip) chip.classList.add('fw-detected');
+  } catch (ignore) {}
+}
+
+// Updates the console status pill (e.g. "Ready" -> "Unsupported firmware").
+function set_status(text) {
+  try {
+    const t = document.getElementById('status-text');
+    if (t) t.textContent = text;
+  } catch (ignore) {}
+}
+
+// Shown once when the chain succeeds: a success banner at the bottom (the green
+// twin of the red restart banner) telling the user the jailbreak is done.
+function show_success() {
+  try {
+    const el = document.getElementById('success-banner');
+    if (el) {
+      el.innerHTML =
+        '\uD83C\uDFC4 <strong>Jailbreak complete!</strong> Fox Gear rode the wave all the way in &mdash; your PS5 is yours now. Go have some fun. \uD83E\uDD19';
+      el.hidden = false;
+    }
+    set_status('Jailbroken');
+    if (typeof progress !== 'undefined') progress.done();
+  } catch (ignore) {}
+}
+//#endregion
+
+//#region Post-jailbreak: Payload Manager
+// Once the native stage has executed elfldr.elf, elfldr stays resident and binds
+// INADDR_ANY:9021 (elfldr/socksrv.c). It accepts a GET /?uri=<url> request,
+// downloads the ELF at that URL, and launches it in its own process. Use that
+// endpoint to load pldmgr.elf from the site root automatically.
+const ELFLDR_HOSTS = ['127.0.0.1', 'localhost'];
+const ELFLDR_PORT = 9021;
+const PLDMGR_FILE = 'pldmgr.elf';
+const PLDMGR_MENU_PORT = 8084; // MENU_PORT in pldmgr/include/pldmgr.h
+
+// Same candidate/ELF-magic check as the boot scripts' elfldr.elf fetch, so a
+// 404 HTML fallback page is never handed to elfldr as a payload.
+function pldmgr_elf_url() {
+  const pageDir = window.location.href.split(/[?#]/)[0].replace(/\/[^/]*$/, '/');
+  const candidates = [...new Set([
+    pageDir + PLDMGR_FILE,
+    window.location.origin + '/' + PLDMGR_FILE,
+    pageDir + '../' + PLDMGR_FILE,
+  ])];
+  for (const url of candidates) {
+    try {
+      const xhr = new XMLHttpRequest();
+      xhr.open('GET', url, false);
+      xhr.overrideMimeType('text/plain; charset=x-user-defined');
+      xhr.send(null);
+      const text = xhr.responseText || '';
+      if (text.length > 0x1000 && text.charCodeAt(0) === 0x7f &&
+          text.charCodeAt(1) === 0x45 && text.charCodeAt(2) === 0x4c &&
+          text.charCodeAt(3) === 0x46) {
+        return url;
+      }
+    } catch (ignore) {}
+  }
+  return null;
+}
+
+function elfldr_get(url, timeout_ms) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const xhr = new XMLHttpRequest();
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try { xhr.abort(); } catch (ignore) {}
+      reject(new Error('timeout'));
+    }, timeout_ms);
+    function finish(err, ok) {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      xhr.onload = null;
+      xhr.onerror = null;
+      if (err) reject(err);
+      else resolve(ok);
+    }
+    xhr.open('GET', url, true);
+    xhr.onload = () => finish(null, xhr.status === 200 || xhr.status === 0);
+    xhr.onerror = () => finish(new Error('connection refused or blocked'), false);
+    xhr.send(null);
+  });
+}
+
+async function launch_payload_manager() {
+  const payloadUrl = pldmgr_elf_url();
+  if (!payloadUrl) {
+    logger.log('[!]', 'Payload Manager: pldmgr.elf was not found at the site root — load it manually.');
+    return;
+  }
+
+  // Static host (GitHub Pages): ask elfldr on loopback directly. elfldr may
+  // still be binding 9021 right after the native stage returns, so retry across
+  // both loopback names. Failures are advisory: [!] does not trip the restart
+  // banner or mark the chain failed.
+  const deadline = Date.now() + 10000;
+  let lastError = 'no response';
+  while (Date.now() < deadline) {
+    for (const host of ELFLDR_HOSTS) {
+      const url = `http://${host}:${ELFLDR_PORT}/?uri=${encodeURIComponent(payloadUrl)}`;
+      try {
+        if (await elfldr_get(url, 1500)) {
+          logger.info(`Payload Manager: sent pldmgr.elf to elfldr at ${host}:${ELFLDR_PORT}`);
+          logger.info(`Payload Manager dashboard: http://127.0.0.1:${PLDMGR_MENU_PORT}`);
+          set_status('Jailbroken \u00b7 Payload Manager');
+          show_pldmgr_link();
+          return;
+        }
+      } catch (e) {
+        lastError = e && e.message ? e.message : String(e);
+      }
+    }
+    await new Promise((resolve) => setTimeout(resolve, 400));
+  }
+  logger.log('[!]', `Payload Manager: could not reach elfldr on 127.0.0.1:${ELFLDR_PORT} (${lastError}).`);
+  logger.log('[!]', 'Send pldmgr.elf manually: python3 payload_sender.py 127.0.0.1 9021 pldmgr.elf');
+}
+
+function show_pldmgr_link() {
+  try {
+    const el = document.getElementById('pldmgr-link');
+    if (!el) return;
+    el.innerHTML =
+      `Payload Manager: <a href="http://127.0.0.1:${PLDMGR_MENU_PORT}" target="_blank" rel="noopener">http://127.0.0.1:${PLDMGR_MENU_PORT}</a>`;
+    el.hidden = false;
+  } catch (ignore) {}
+}
+//#endregion
+
+main().catch((error) => logger.error((error && error.stack) || error));
