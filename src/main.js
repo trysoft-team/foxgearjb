@@ -120,6 +120,7 @@ async function main() {
 
   if (!result.ok) {
     logger.error(`verdict: ${result.verdict}`);
+    retry_after_failure(result.verdict);
     return;
   }
 
@@ -156,6 +157,32 @@ function set_status(text) {
     if (t) t.textContent = text;
   } catch (ignore) {}
 }
+
+//#region Auto-retry
+// The native stage's file-descriptor-table reclaim (P12FD) is heap-grooming
+// dependent and can miss on any firmware, but especially 14.00 where the
+// offsets are unverified. A fresh page load re-randomises the heap, so on a
+// retryable stage failure we reload automatically (bounded) until it lands.
+const AUTO_RETRY_MAX = 10;
+function retry_after_failure(verdict) {
+  try {
+    if (/[?&]noretry=1\b/.test(window.location.search)) return;
+    const m = /[?&]retry=(\d+)/.exec(window.location.search);
+    const n = m ? parseInt(m[1], 10) : 0;
+    if (n >= AUTO_RETRY_MAX) {
+      logger.log('[!]', `Auto-retry limit reached (${AUTO_RETRY_MAX}) — reload manually to try again.`);
+      return;
+    }
+    const next = n + 1;
+    logger.log('[!]', `Auto-retry ${next}/${AUTO_RETRY_MAX} after: ${String(verdict).split('|')[0]}`);
+    const has = /[?&]retry=\d+/.test(window.location.search);
+    const qs = has
+      ? window.location.search.replace(/([?&])retry=\d+/, '$1retry=' + next)
+      : (window.location.search ? window.location.search + '&retry=' + next : '?retry=' + next);
+    setTimeout(() => { window.location.href = window.location.pathname + qs; }, 700);
+  } catch (ignore) {}
+}
+//#endregion
 
 // Shown once when the chain succeeds: a success banner at the bottom (the green
 // twin of the red restart banner) telling the user the jailbreak is done.
