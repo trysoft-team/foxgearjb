@@ -17,6 +17,9 @@
 
 * { box-sizing: border-box; }
 
+/* Author display rules must not override the hidden attribute. */
+[hidden] { display: none !important; }
+
 html { height: 100%; overflow: hidden; }
 
 body {
@@ -275,13 +278,37 @@ h1 {
   .progress-fill::after { animation: none; }
 }
 
-/* completion confirmation, shown directly under the bar on success so it's
-   always visible on a TV (the bottom success banner can fall under overscan) */
+/* ---------- status dock (out of flow: no layout shift on success) ---------- */
+/* Completion notices are fixed above the page rather than inserted into the
+   fixed-height centered .page flex column. Revealing them on success therefore
+   does not re-center the page or resize the console. */
+.result-dock {
+  position: fixed;
+  left: 50%;
+  bottom: max(36px, calc(env(safe-area-inset-bottom) + 20px));
+  transform: translateX(-50%);
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: min(100% - 64px, 1240px);
+  pointer-events: none;
+}
+.result-dock > * {
+  flex: none;
+  pointer-events: auto;
+  box-shadow: 0 14px 38px rgba(0, 0, 0, 0.6);
+}
+
+/* completion confirmation, shown above the console so it's always visible on a
+   TV (the bottom success banner can fall under overscan) */
 .done-note {
-  margin: -2px 0 0;
+  margin: 0;
   padding: 12px 16px;
   border-radius: 10px;
-  background: rgba(47, 228, 207, 0.12);
+  background:
+    linear-gradient(rgba(47, 228, 207, 0.12), rgba(47, 228, 207, 0.12)),
+    var(--panel);
   border: 1px solid rgba(47, 228, 207, 0.55);
   color: #5fe3cf;
   font-family: var(--mono);
@@ -289,7 +316,7 @@ h1 {
   font-weight: 750;
   letter-spacing: 0.05em;
   text-align: center;
-  box-shadow: 0 0 20px rgba(47, 228, 207, 0.18);
+  box-shadow: 0 0 20px rgba(47, 228, 207, 0.18), 0 14px 38px rgba(0, 0, 0, 0.6);
 }
 
 /* ---------- console ---------- */
@@ -445,12 +472,16 @@ h2 {
   text-align: center;
 }
 .restart-banner {
-  background: rgba(255, 77, 46, 0.1);
+  background:
+    linear-gradient(rgba(255, 77, 46, 0.1), rgba(255, 77, 46, 0.1)),
+    var(--panel);
   border: 1px solid rgba(255, 77, 46, 0.5);
   color: #ff7d6b;
 }
 .success-banner {
-  background: rgba(47, 228, 207, 0.1);
+  background:
+    linear-gradient(rgba(47, 228, 207, 0.1), rgba(47, 228, 207, 0.1)),
+    var(--panel);
   border: 1px solid rgba(47, 228, 207, 0.5);
   color: #5fe3cf;
   font-weight: 750;
@@ -459,7 +490,9 @@ h2 {
   margin: 0;
   padding: 12px 16px;
   border-radius: 10px;
-  background: rgba(47, 228, 207, 0.08);
+  background:
+    linear-gradient(rgba(47, 228, 207, 0.08), rgba(47, 228, 207, 0.08)),
+    var(--panel);
   border: 1px solid rgba(47, 228, 207, 0.35);
   color: #5fe3cf;
   font-family: var(--mono);

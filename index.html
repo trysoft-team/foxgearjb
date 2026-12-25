@@ -38,8 +38,6 @@
         </div>
       </div>
 
-      <p id="done-note" class="done-note" role="status" hidden></p>
-
       <section class="console" aria-label="Jailbreak logs">
         <div class="console-header">
           <div class="console-heading">
@@ -54,14 +52,19 @@
         <div class="console-footer"><span>FOX GEAR · CONSOLE OUTPUT</span><span id="log-count">native bootstrap</span></div>
       </section>
 
+    </main>
+
+    <!-- Completion/status notices float above the page instead of taking part in
+         the fixed-height centered flex layout, so revealing them on success does
+         not reflow or shift the UI. -->
+    <div id="result-dock" class="result-dock" aria-live="polite">
+      <p id="done-note" class="done-note" role="status" hidden></p>
       <p id="success-banner" class="success-banner" role="status" hidden></p>
-
       <p id="pldmgr-link" class="pldmgr-link" role="status" hidden></p>
-
       <p id="restart-banner" class="restart-banner" role="alert" hidden>
         &#9888; Something failed &mdash; please <strong>restart your PS5</strong> and reload this page to try again.
       </p>
-    </main>
+    </div>
 
     <!-- Native bootstrap: load the modular src/ chain entry. src/main.js loads
          src/core.js (the logger that writes to #console above) and the rest of the
