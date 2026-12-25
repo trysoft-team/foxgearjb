@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="en" manifest="../cache.appcache">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
+    <title>Fox Gear — Reset Cache</title>
+    <style>
+      html, body {
+        margin: 0;
+        min-height: 100%;
+        background: #0a0806;
+        color: #f4efe6;
+        font: 18px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      }
+      main {
+        max-width: 36rem;
+        margin: 0 auto;
+        padding: 18vh 1.5rem 3rem;
+        text-align: center;
+      }
+      h1 { font-size: 2rem; margin: 0 0 0.75rem; }
+      p { color: #c9bfae; margin: 0.75rem 0; }
+      #status {
+        display: inline-block;
+        margin-top: 1.25rem;
+        padding: 0.65rem 1rem;
+        border: 1px solid #3a2c22;
+        border-radius: 10px;
+        background: rgba(20, 16, 12, 0.8);
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 0.95rem;
+        color: #ffb15c;
+        word-break: break-word;
+      }
+      a { color: #ff7a45; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Fox Gear Cache Reset</h1>
+      <p>Clearing browser caches and rebuilding the offline copy&hellip;</p>
+      <div id="status" role="status" aria-live="polite">Starting reset&hellip;</div>
+      <p><a href="../">Back to Fox Gear</a></p>
+    </main>
+    <script>
+      (function () {
+        'use strict';
+        var statusEl = document.getElementById('status');
+        function setStatus(text) {
+          try { statusEl.textContent = text; } catch (e) {}
+        }
+        function redirect() {
+          var base = window.location.href.split(/[?#]/)[0].replace(/reset\/?$/, '');
+          setStatus('Cache cleared \u2014 reloading Fox Gear\u2026');
+          setTimeout(function () {
+            window.location.replace(base + '?fresh=' + Date.now());
+          }, 500);
+        }
+
+        async function clearBrowserCaches() {
+          // Service Worker registrations + Cache Storage (desktop / SW browsers).
+          try {
+            if (navigator.serviceWorker && navigator.serviceWorker.getRegistrations) {
+              var regs = await navigator.serviceWorker.getRegistrations();
+              await Promise.all(regs.map(function (reg) {
+                return reg.unregister().catch(function () {});
+              }));
+            }
+          } catch (e) {}
+          try {
+            if (typeof caches !== 'undefined' && caches.keys) {
+              var keys = await caches.keys();
+              await Promise.all(keys.filter(function (key) {
+                return key.indexOf('foxgear') === 0;
+              }).map(function (key) { return caches.delete(key); }));
+            }
+          } catch (e) {}
+          try { window.localStorage.removeItem('foxgear_run_mode'); } catch (e) {}
+          try { window.sessionStorage.removeItem('foxgear_appcache_reloaded'); } catch (e) {}
+        }
+
+        function resetAppCache() {
+          return new Promise(function (resolve) {
+            var cache = null;
+            try { cache = window.applicationCache; } catch (e) {}
+            if (!cache) { resolve(); return; }
+
+            var done = false;
+            var timer = null;
+            var listeners = [];
+            function on(name, fn) {
+              try { cache.addEventListener(name, fn, false); listeners.push([name, fn]); } catch (e) {}
+            }
+            function finish() {
+              if (done) return;
+              done = true;
+              if (timer) clearTimeout(timer);
+              for (var i = 0; i < listeners.length; i++) {
+                try { cache.removeEventListener(listeners[i][0], listeners[i][1], false); } catch (e) {}
+              }
+              resolve();
+            }
+            function swapIfNeeded() {
+              try { if (cache.status === cache.UPDATEREADY) cache.swapCache(); } catch (e) {}
+            }
+
+            on('checking', function () { setStatus('Checking cache manifest\u2026'); });
+            on('downloading', function () { setStatus('Re-downloading cached files\u2026'); });
+            on('progress', function (ev) {
+              try {
+                if (ev && ev.total > 0) {
+                  setStatus('Caching ' + Math.min(99, Math.round(ev.loaded * 100 / ev.total)) + '%');
+                }
+              } catch (e) {}
+            });
+            on('cached', function () { swapIfNeeded(); setStatus('Fresh cache downloaded.'); finish(); });
+            on('noupdate', function () { setStatus('Cache is current.'); finish(); });
+            on('updateready', function () { swapIfNeeded(); setStatus('Fresh cache ready.'); finish(); });
+            on('error', function () { setStatus('Cache download failed \u2014 reload /reset to try again.'); finish(); });
+            on('obsolete', function () {
+              // Old manifest disappeared; reloading this page starts a fresh cache.
+              setStatus('Cache was obsolete \u2014 reloading reset page\u2026');
+              finish();
+              try {
+                if (!window.sessionStorage.getItem('foxgear_reset_reloaded')) {
+                  window.sessionStorage.setItem('foxgear_reset_reloaded', '1');
+                  setTimeout(function () { window.location.reload(); }, 400);
+                  return;
+                }
+              } catch (e) {}
+            });
+
+            timer = setTimeout(function () {
+              setStatus('Timed out waiting for the cache \u2014 reload /reset to try again.');
+              finish();
+            }, 120000);
+
+            var status = -1;
+            try { status = cache.status; } catch (e) {}
+            if (status === cache.UPDATEREADY) {
+              swapIfNeeded();
+              setStatus('Fresh cache ready.');
+              finish();
+              return;
+            }
+            if (status === cache.OBSOLETE) {
+              setStatus('Cache was obsolete \u2014 reloading reset page\u2026');
+              finish();
+              try { window.location.reload(); } catch (e) {}
+              return;
+            }
+            // Trigger a manifest check when the browser has not already started one.
+            try {
+              if (status === cache.IDLE || status === cache.UNCACHED) cache.update();
+            } catch (e) {}
+          });
+        }
+
+        (async function () {
+          setStatus('Clearing browser caches\u2026');
+          await clearBrowserCaches();
+          await resetAppCache();
+          redirect();
+        })();
+      })();
+    </script>
+  </body>
+</html>
