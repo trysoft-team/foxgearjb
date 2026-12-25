@@ -9,7 +9,7 @@
 // stage fetches elfldr.elf with a raw GET, which is intercepted here too. The
 // chain appends ?v=<timestamp> cache-busting, handled via ignoreSearch.
 
-const CACHE = 'foxgear-v7';
+const CACHE = 'foxgear-v8';
 const SCOPE_URL = new URL('./', self.location).href;
 const SCOPE_PATH = new URL('./', self.location).pathname;
 const INDEX_URL = new URL('index.html', self.location).href;
@@ -33,11 +33,15 @@ const ASSETS = [
   './src/firmware/offsets/14.20.js',
   './src/firmware/offsets/14.22.js',
   './src/firmware/offsets/14.23.js',
+  './src/firmware/offsets/14.40.js',
+  './src/firmware/offsets/14.42.js',
   './src/firmware/calibration/14.00.js',
   './src/firmware/calibration/14.10.js',
   './src/firmware/calibration/14.20.js',
   './src/firmware/calibration/14.22.js',
   './src/firmware/calibration/14.23.js',
+  './src/firmware/calibration/14.40.js',
+  './src/firmware/calibration/14.42.js',
   './src/webkit/arw.js',
   './src/webkit/fontranges-entry.js',
   './src/native/boot.fast.js',

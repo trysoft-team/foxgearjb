@@ -1,5 +1,5 @@
 CACHE MANIFEST
-# Fox Gear AppCache v2 (2026-12-25) — bump this comment to update cached files
+# Fox Gear AppCache v3 (2026-12-25) — bump this comment to update cached files
 # Relative URLs resolve against this manifest, so the same file works at /
 # (local server) and under /foxgearjb/ (GitHub Pages).
 
@@ -18,11 +18,15 @@ src/firmware/offsets/14.10.js
 src/firmware/offsets/14.20.js
 src/firmware/offsets/14.22.js
 src/firmware/offsets/14.23.js
+src/firmware/offsets/14.40.js
+src/firmware/offsets/14.42.js
 src/firmware/calibration/14.00.js
 src/firmware/calibration/14.10.js
 src/firmware/calibration/14.20.js
 src/firmware/calibration/14.22.js
 src/firmware/calibration/14.23.js
+src/firmware/calibration/14.40.js
+src/firmware/calibration/14.42.js
 src/webkit/arw.js
 src/webkit/fontranges-entry.js
 src/native/boot.fast.js
