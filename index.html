@@ -7,6 +7,20 @@
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
     <title>Fox Gear — PS5 14.22 / 14.23 FontRanges native bootstrap</title>
     <link rel="stylesheet" href="styles.css" />
+    <script>
+      // Offline cache: register the service worker on first load so it can
+      // precache the chain + ELFs and serve them from cache on later visits.
+      // main.js awaits this promise before running the exploit.
+      if ('serviceWorker' in navigator) {
+        try {
+          window.__sw_registration = navigator.serviceWorker.register('sw.js').catch(function () {
+            return null;
+          });
+        } catch (e) {
+          window.__sw_registration = Promise.resolve(null);
+        }
+      }
+    </script>
   </head>
   <body>
     <main class="page">
@@ -34,7 +48,11 @@
         <div class="progress-track"><div class="progress-fill" id="progress-fill"></div></div>
         <div class="progress-meta">
           <span class="progress-label" id="progress-label">Standing by</span>
-          <span class="progress-pct" id="progress-pct">0%</span>
+          <span class="progress-side">
+            <span class="cache-pill" id="cache-status" data-state="checking" role="status" aria-live="polite">CACHE: CHECKING…</span>
+            <span class="net-pill" id="net-status" data-state="online" role="status" aria-live="polite">ONLINE</span>
+            <span class="progress-pct" id="progress-pct">0%</span>
+          </span>
         </div>
       </div>
 

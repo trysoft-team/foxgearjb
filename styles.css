@@ -257,6 +257,43 @@ h1 {
 }
 .progress-label { text-transform: uppercase; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .progress-pct { flex: none; color: var(--amber-bright); }
+.progress-side { display: flex; align-items: center; gap: 10px; flex: none; }
+.cache-pill, .net-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: rgba(20, 26, 38, 0.6);
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  white-space: nowrap;
+}
+.cache-pill::before, .net-pill::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  box-shadow: 0 0 8px currentColor;
+}
+.cache-pill[data-state="checking"],
+.cache-pill[data-state="caching"] { color: var(--amber-bright); border-color: rgba(255, 150, 60, 0.45); }
+.cache-pill[data-state="checking"]::before,
+.cache-pill[data-state="caching"]::before { animation: pulse 1.2s ease-in-out infinite; }
+.cache-pill[data-state="ready"] {
+  color: var(--teal);
+  border-color: rgba(47, 228, 207, 0.45);
+  background: rgba(47, 228, 207, 0.08);
+}
+.cache-pill[data-state="unsupported"],
+.cache-pill[data-state="error"] { color: #ff8a7a; border-color: rgba(255, 77, 46, 0.45); }
+.net-pill[data-state="online"] { color: #4fe39b; border-color: rgba(79, 227, 155, 0.35); }
+.net-pill[data-state="offline"] { color: var(--amber-bright); border-color: rgba(255, 150, 60, 0.45); }
 
 .progress.is-done .progress-fill {
   background: linear-gradient(90deg, var(--teal), #4fe39b);
@@ -508,6 +545,9 @@ h2 {
 /* ---------- responsive ---------- */
 @media (max-width: 520px) {
   .page { width: min(100% - 28px, 680px); padding: 18px 0 12px; }
+  .progress-meta { font-size: 10px; }
+  .progress-side { gap: 6px; }
+  .cache-pill, .net-pill { padding: 2px 7px; font-size: 9px; }
   .brand-row { gap: 13px; }
   .logo-frame { width: 56px; height: 56px; padding: 6px; }
   h1 { font-size: clamp(26px, 9vmin, 40px); }

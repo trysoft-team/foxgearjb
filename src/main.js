@@ -59,10 +59,118 @@ function load_script(src) {
 }
 //#endregion
 
+//#region Offline cache status + gate
+// Visible CACHE / ONLINE-OFFLINE pills under the progress bar. On first load the
+// exploit waits until the service worker has precached the whole site, so a
+// successful run also guarantees an offline-ready cache. Later loads are served
+// from that cache and the gate resolves immediately.
+const CACHE_REQUIRED = [
+  'index.html', 'styles.css', 'logo.jpeg', 'elfldr.elf', 'pldmgr.elf',
+  'src/core.js', 'src/firmware/supported.js', 'src/webkit/arw.js',
+  'src/webkit/fontranges-entry.js', 'src/native/boot.fast.js',
+  'src/native/rop.js', 'src/native/call.js', 'src/native/arena.js', 'src/userland.js',
+];
+
+function set_cache_state(state, text) {
+  try {
+    const el = document.getElementById('cache-status');
+    if (!el) return;
+    el.dataset.state = state;
+    el.textContent = text;
+  } catch (ignore) {}
+}
+
+function update_net_state() {
+  try {
+    const el = document.getElementById('net-status');
+    if (!el) return;
+    const online = typeof navigator === 'undefined' || navigator.onLine !== false;
+    el.dataset.state = online ? 'online' : 'offline';
+    el.textContent = online ? 'ONLINE' : 'OFFLINE';
+  } catch (ignore) {}
+}
+
+function init_cache_status() {
+  update_net_state();
+  try {
+    window.addEventListener('online', update_net_state);
+    window.addEventListener('offline', update_net_state);
+  } catch (ignore) {}
+  if (typeof navigator === 'undefined' || !('serviceWorker' in navigator) || typeof caches === 'undefined') {
+    set_cache_state('unsupported', 'CACHE: N/A');
+  } else {
+    set_cache_state('checking', 'CACHE: CHECKING…');
+  }
+}
+
+async function missing_cached_assets() {
+  const hits = await Promise.all(CACHE_REQUIRED.map((u) => {
+    try {
+      return caches.match(new URL(u, window.location.href).href).catch(() => null);
+    } catch (e) {
+      return Promise.resolve(null);
+    }
+  }));
+  return CACHE_REQUIRED.filter((u, i) => !hits[i]);
+}
+
+async function wait_for_cache() {
+  if (typeof navigator === 'undefined' || !('serviceWorker' in navigator) || typeof caches === 'undefined') {
+    set_cache_state('unsupported', 'CACHE: N/A');
+    logger.log('[!]', 'Cache: service workers not supported — running without offline cache.');
+    return false;
+  }
+  const timeout = (ms) => new Promise((resolve) => setTimeout(() => resolve(null), ms));
+  try {
+    set_status('Caching site…');
+    set_cache_state('caching', 'CACHE: CACHING…');
+    logger.info('Cache: preparing offline copy of the site…');
+
+    const reg = await Promise.race([
+      window.__sw_registration || navigator.serviceWorker.register('sw.js').catch(() => null),
+      timeout(8000),
+    ]);
+    if (!reg) {
+      set_cache_state('unsupported', 'CACHE: UNAVAILABLE');
+      logger.log('[!]', 'Cache: service worker registration failed — continuing online-only.');
+      set_status('Running');
+      return false;
+    }
+
+    const ready = await Promise.race([navigator.serviceWorker.ready, timeout(30000)]);
+    if (!ready) {
+      set_cache_state('error', 'CACHE: TIMEOUT');
+      logger.log('[!]', 'Cache: timed out precaching — continuing anyway.');
+      set_status('Running');
+      return false;
+    }
+
+    const missing = await missing_cached_assets();
+    if (missing.length === 0) {
+      set_cache_state('ready', 'CACHE: READY');
+      logger.info('✓ Cache: site cached — offline jailbreak ready.');
+      set_status('Running');
+      return true;
+    }
+    set_cache_state('error', `CACHE: ${missing.length} MISSING`);
+    logger.log('[!]', `Cache: missing ${missing.length} asset(s) (${missing.slice(0, 3).join(', ')}) — continuing anyway.`);
+    set_status('Running');
+    return false;
+  } catch (e) {
+    set_cache_state('error', 'CACHE: FAILED');
+    logger.log('[!]', `Cache: precache failed (${e && e.message ? e.message : e}) — continuing anyway.`);
+    set_status('Running');
+    return false;
+  }
+}
+//#endregion
+
 //#region Bootstrap
 async function main() {
   await load_script('src/core.js');
   logger.init();
+  init_cache_status();
+  await wait_for_cache();
 
   version.init();
 
