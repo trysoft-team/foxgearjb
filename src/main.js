@@ -452,11 +452,23 @@ function init_cache_status() {
       } catch (e) {}
     });
     on('cached', () => { appcache_failed = false; set_cache_state('ready', 'CACHE: READY'); });
-    on('noupdate', () => { appcache_failed = false; set_cache_state('ready', 'CACHE: READY'); });
+    on('noupdate', () => {
+      appcache_failed = false;
+      set_cache_state('ready', 'CACHE: READY');
+      try { window.sessionStorage.removeItem('foxgear_appcache_reloaded'); } catch (e) {}
+    });
     on('updateready', () => {
       appcache_failed = false;
       try { if (cache.status === cache.UPDATEREADY) cache.swapCache(); } catch (e) {}
       set_cache_state('ready', 'CACHE: READY');
+      // The active AppCache was just replaced, but this document is still the
+      // old HTML. Reload once so the freshly cached page/scripts/button appear.
+      try {
+        if (!window.sessionStorage.getItem('foxgear_appcache_reloaded')) {
+          window.sessionStorage.setItem('foxgear_appcache_reloaded', '1');
+          setTimeout(() => window.location.reload(), 300);
+        }
+      } catch (e) {}
     });
     on('error', () => { appcache_failed = true; set_cache_state('error', 'CACHE: FAILED'); });
     on('obsolete', () => { appcache_failed = true; set_cache_state('empty', 'CACHE: OBSOLETE'); });
