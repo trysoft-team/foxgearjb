@@ -1073,11 +1073,37 @@ async function launch_payload_manager() {
   }
   const payloadUrl = payload.url;
 
-  // Offline-safe path (no host server / no browser network needed): push the
-  // cached pldmgr.elf bytes straight to elfldr's loopback socket through the
-  // native syscall layer. elfldr accepts a raw ELF stream on port 9021 (the
-  // same protocol as payload_sender.py). Works after jailbreak even when the
-  // site was served from AppCache with the Mac server unreachable.
+  // Preferred path whenever the host server is reachable (online mode, and
+  // offline mode while the Mac still serves the site): the local server's
+  // same-origin /pldmgr-autoload endpoint forwards the GET to the console's
+  // own IP:9021. An HTTPS page cannot XHR directly to http://127.0.0.1:9021
+  // (WebKit blocks it as mixed content), so let the host relay it instead.
+  // Field-tested: the native loopback below can stall the page's JS thread,
+  // so it is strictly a last resort for an unreachable host.
+  const relayUrl = window.location.origin + '/pldmgr-autoload';
+  try {
+    if (await elfldr_get(relayUrl, 17000)) {
+      logger.info(`Payload Manager: sent pldmgr.elf to elfldr via ${relayUrl}`);
+      const up = await verify_pldmgr_up();
+      if (up === false) {
+        pldmgr_log(`[!] Payload Manager: relay accepted but port ${PLDMGR_MENU_PORT} never answered — pldmgr may have failed to start.`);
+      } else if (up === true) {
+        pldmgr_log(`Payload Manager: dashboard is up on 127.0.0.1:${PLDMGR_MENU_PORT}.`);
+      }
+      logger.info(`Payload Manager dashboard: http://127.0.0.1:${PLDMGR_MENU_PORT}`);
+      flush_console_capture();
+      set_status('Jailbroken \u00b7 Payload Manager');
+      show_pldmgr_link();
+      return;
+    }
+  } catch (e) {
+    pldmgr_log('[!] Payload Manager: same-origin relay unavailable, trying native loopback upload.');
+  }
+
+  // True-offline fallback (host server unreachable): push the cached
+  // pldmgr.elf bytes straight to elfldr's loopback socket through the native
+  // syscall layer. elfldr accepts a raw ELF stream on port 9021 (the same
+  // protocol as payload_sender.py).
   if (typeof send_network_stream === 'function') {
     const native_deadline = Date.now() + 6000;
     let native_error = 'no response';
@@ -1101,33 +1127,8 @@ async function launch_payload_manager() {
         await new Promise((resolve) => setTimeout(resolve, 300));
       }
     }
-    logger.log('[!]', `Payload Manager: native loopback upload failed (${native_error}); trying host relay.`);
+    logger.log('[!]', `Payload Manager: native loopback upload failed (${native_error}); trying elfldr directly.`);
     flush_console_capture();
-  }
-
-  // Preferred path when the host server is reachable: the local server's
-  // same-origin /pldmgr-autoload endpoint
-  // forwards the GET to the console's own IP:9021. An HTTPS page cannot XHR
-  // directly to http://127.0.0.1:9021 (WebKit blocks it as mixed content), so
-  // let the host relay it instead. Only the local .serve/ servers provide this.
-  const relayUrl = window.location.origin + '/pldmgr-autoload';
-  try {
-    if (await elfldr_get(relayUrl, 17000)) {
-      logger.info(`Payload Manager: sent pldmgr.elf to elfldr via ${relayUrl}`);
-      const up = await verify_pldmgr_up();
-      if (up === false) {
-        pldmgr_log(`[!] Payload Manager: relay accepted but port ${PLDMGR_MENU_PORT} never answered — pldmgr may have failed to start.`);
-      } else if (up === true) {
-        pldmgr_log(`Payload Manager: dashboard is up on 127.0.0.1:${PLDMGR_MENU_PORT}.`);
-      }
-      logger.info(`Payload Manager dashboard: http://127.0.0.1:${PLDMGR_MENU_PORT}`);
-      flush_console_capture();
-      set_status('Jailbroken \u00b7 Payload Manager');
-      show_pldmgr_link();
-      return;
-    }
-  } catch (e) {
-    logger.log('[!]', 'Payload Manager: same-origin relay unavailable, trying elfldr directly.');
   }
 
   // Fallback for generic static hosts: ask elfldr on loopback directly. It may

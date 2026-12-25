@@ -440,6 +440,7 @@ function send_network_stream(ip_address, port, buffer, chunk_size) {
 
       const data = malloc(chunk);
       let offset = 0;
+      let chunks_sent = 0;
       while (offset < bytes.length) {
         const n = Math.min(chunk, bytes.length - offset);
         write_buffer(data, bytes.subarray(offset, offset + n));
@@ -450,6 +451,17 @@ function send_network_stream(ip_address, port, buffer, chunk_size) {
           sent += Number(written);
         }
         offset += n;
+        chunks_sent++;
+        // Progress telemetry: beam every 512 KiB so a stalled upload is
+        // visible on the host instead of silently freezing the page.
+        if (chunks_sent % 32 === 0) {
+          try {
+            if (typeof logger !== 'undefined' && typeof flush_console_capture === 'function') {
+              logger.info(`Payload Manager: native upload ${Math.min(99, Math.round(offset * 100 / bytes.length))}% (${offset}/${bytes.length} bytes)`);
+              flush_console_capture();
+            }
+          } catch (ignore_progress) {}
+        }
       }
     } finally {
       native_syscall(SYSCALL.close, [fd]);
