@@ -101,6 +101,12 @@ function load_script(src) {
 //   online  -> network-first (fresh assets from the host)
 //   offline -> cache-first: reuse an existing complete cache, otherwise cache
 //              the whole site into browser Cache Storage first, then run.
+// pldmgr.elf is cached so Payload Manager can auto-run while truly offline (no
+// host): the native-loopback upload streams these cached bytes to elfldr. When
+// the host is reachable (online, or offline while the Mac still serves) the
+// /pldmgr-autoload relay is used instead and these bytes are not needed, but
+// caching them is what makes the host-gone case work. elfldr.elf is likewise
+// cached — the native boot stage fetches it with a synchronous XHR offline.
 const CACHE_REQUIRED = [
   'index.html', 'styles.css', 'logo.jpeg', 'elfldr.elf', 'pldmgr.elf',
   'src/core.js', 'src/firmware/supported.js', 'src/webkit/arw.js',
@@ -893,7 +899,7 @@ async function main() {
   show_success();
   logger.info(`pid = ${result.verdict}`);
   try {
-    await launch_payload_manager();
+    await launch_payload_manager(result.verdict);
   } catch (e) {
     logger.log('[!]', `Payload Manager: ${e && e.message ? e.message : String(e)}`);
   }
@@ -1014,6 +1020,37 @@ function pldmgr_elf_data() {
   return null;
 }
 
+// Call the host /pldmgr-autoload relay and accept it only on the relay's own
+// "OK:" reply. This matters offline: the AppCache FALLBACK serves index.html
+// (status 200) for the uncached relay URL when the host is gone, and a bare
+// status check would mistake that HTML for a successful hand-off, show a dead
+// link, and skip the native-loopback upload. Checking the body makes the caller
+// fall through to the cached-bytes upload instead.
+function relay_sent_ok(url, timeout_ms) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const xhr = new XMLHttpRequest();
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try { xhr.abort(); } catch (ignore) {}
+      resolve(false);
+    }, timeout_ms);
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(ok);
+    };
+    xhr.open('GET', url, true);
+    // The relay replies "OK: pldmgr.elf sent to elfldr"; anything else (an
+    // AppCache fallback HTML page, a 502, an error) is not a real hand-off.
+    xhr.onload = () => finish(xhr.status === 200 && /^OK:/.test(xhr.responseText || ''));
+    xhr.onerror = () => finish(false);
+    xhr.send(null);
+  });
+}
+
 function elfldr_get(url, timeout_ms) {
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -1065,7 +1102,19 @@ async function verify_pldmgr_up() {
   return false;
 }
 
-async function launch_payload_manager() {
+// Advice shown when every elfldr delivery route fails. After an
+// ALREADY_JAILBROKEN run the boot script returns before it ever loads elfldr,
+// so nothing is listening on 9021 this boot and "send it manually" is wrong —
+// only a reboot (which clears the already-jailbroken kernel state) lets a fresh
+// run start elfldr and Payload Manager.
+function pldmgr_failure_message(verdict) {
+  if (/^ALREADY_JAILBROKEN/.test(String(verdict || ''))) {
+    return 'Payload Manager: the console was already jailbroken on an earlier boot, so elfldr is not running this session. Reboot the PS5, then run Fox Gear again to start Payload Manager.';
+  }
+  return `Payload Manager: could not reach elfldr on 127.0.0.1:${ELFLDR_PORT} — send pldmgr.elf manually: python3 payload_sender.py 127.0.0.1 9021 pldmgr.elf`;
+}
+
+async function launch_payload_manager(jb_verdict) {
   const payload = pldmgr_elf_data();
   if (!payload) {
     logger.log('[!]', 'Payload Manager: pldmgr.elf was not found at the site root — load it manually.');
@@ -1082,7 +1131,7 @@ async function launch_payload_manager() {
   // so it is strictly a last resort for an unreachable host.
   const relayUrl = window.location.origin + '/pldmgr-autoload';
   try {
-    if (await elfldr_get(relayUrl, 17000)) {
+    if (await relay_sent_ok(relayUrl, 17000)) {
       logger.info(`Payload Manager: sent pldmgr.elf to elfldr via ${relayUrl}`);
       const up = await verify_pldmgr_up();
       if (up === false) {
@@ -1096,6 +1145,9 @@ async function launch_payload_manager() {
       show_pldmgr_link();
       return;
     }
+    // Relay reachable but did not confirm the hand-off (host gone → AppCache
+    // fallback HTML, a 502, or elfldr not up): fall through to the native upload.
+    pldmgr_log('[!] Payload Manager: host relay did not confirm — trying native loopback upload of the cached pldmgr.elf.');
   } catch (e) {
     pldmgr_log('[!] Payload Manager: same-origin relay unavailable, trying native loopback upload.');
   }
@@ -1161,8 +1213,12 @@ async function launch_payload_manager() {
     }
     await new Promise((resolve) => setTimeout(resolve, 400));
   }
-  logger.log('[!]', `Payload Manager: could not reach elfldr on 127.0.0.1:${ELFLDR_PORT} (${lastError}).`);
-  logger.log('[!]', 'Send pldmgr.elf manually: python3 payload_sender.py 127.0.0.1 9021 pldmgr.elf');
+  if (/^ALREADY_JAILBROKEN/.test(String(jb_verdict || ''))) {
+    logger.log('[!]', pldmgr_failure_message(jb_verdict));
+  } else {
+    logger.log('[!]', `Payload Manager: could not reach elfldr on 127.0.0.1:${ELFLDR_PORT} (${lastError}).`);
+    logger.log('[!]', pldmgr_failure_message(jb_verdict));
+  }
 }
 
 function show_pldmgr_link() {
