@@ -9,7 +9,7 @@
 // stage fetches elfldr.elf with a raw GET, which is intercepted here too. The
 // chain appends ?v=<timestamp> cache-busting, handled via ignoreSearch.
 
-const CACHE = 'foxgear-v8';
+const CACHE = 'foxgear-v9';
 const SCOPE_URL = new URL('./', self.location).href;
 const SCOPE_PATH = new URL('./', self.location).pathname;
 const INDEX_URL = new URL('index.html', self.location).href;
@@ -137,6 +137,18 @@ self.addEventListener('message', (event) => {
   } else if (data.type === 'PRECACHE') {
     event.waitUntil(
       ensure_precache()
+        .then(respond)
+        .catch((e) => respond({ ok: false, error: String(e) }))
+    );
+  } else if (data.type === 'RECACHE') {
+    // Full re-cache: drop the cache (including any partial/poisoned entries),
+    // restore the run mode, and download every asset again from the host.
+    const mode = data.mode === 'online' ? 'online' : 'offline';
+    event.waitUntil(
+      caches.keys()
+        .then((keys) => Promise.all(keys.map((k) => caches.delete(k))))
+        .then(() => set_mode(mode))
+        .then(() => ensure_precache())
         .then(respond)
         .catch((e) => respond({ ok: false, error: String(e) }))
     );

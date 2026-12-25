@@ -1,4 +1,36 @@
 //#region Errors
+// Host-side console capture: buffer #console lines during the exploit and POST
+// them only after the run finishes, so telemetry cannot disturb heap/GPU timing.
+// ?probes=0 disables capture; ?probes=1 additionally enables full probe telemetry
+// (which must be set before src/webkit/arw.js loads).
+if (/[?&]probes=1\b/.test(window.location.search)) window.PROBE_SEND = true;
+const CONSOLE_CAPTURE = !/[?&]probes=0\b/.test(window.location.search);
+const CONSOLE_RUN_ID = Math.random().toString(36).slice(2) + '-' + Date.now().toString(36);
+const console_lines = [];
+
+function install_console_capture() {
+  const orig = logger.log;
+  logger.log = function (prefix, msg) {
+    orig.call(this, prefix, msg);
+    if (CONSOLE_CAPTURE) {
+      console_lines.push(`${prefix} ${String(msg)}`.replace(/[\r\n]+/g, ' ').slice(0, 400));
+    }
+  };
+}
+
+function flush_console_capture() {
+  if (!CONSOLE_CAPTURE || console_lines.length === 0) return;
+  const lines = console_lines.splice(0);
+  if (typeof navigator === 'undefined' || typeof navigator.sendBeacon !== 'function') return;
+  for (const line of lines) {
+    try {
+      navigator.sendBeacon(`/beacon/LOG?rid=${encodeURIComponent(CONSOLE_RUN_ID)}`, line);
+    } catch (ignore_beacon) {}
+  }
+}
+
+window.addEventListener('pagehide', flush_console_capture);
+
 window.onerror = function (message, source, line, column, error) {
   let msg = message;
 
@@ -9,6 +41,7 @@ window.onerror = function (message, source, line, column, error) {
   }
 
   logger.error(msg);
+  flush_console_capture();
   return true;
 };
 
@@ -22,6 +55,7 @@ window.onunhandledrejection = function (event) {
   }
 
   logger.error(msg);
+  flush_console_capture();
 };
 //#endregion
 
@@ -103,15 +137,24 @@ function cache_log(prefix, msg) {
     return;
   }
   const shown = cache_dom_log(prefix, msg);
-  cache_log_queue.push({ prefix, msg, shown });
+  let beaconed = false;
+  if (shown && CONSOLE_CAPTURE) {
+    // Cache failures happen before the mode picker resolves, so send them to
+    // the host beacon log immediately instead of waiting for the exploit run.
+    console_lines.push(`${prefix} ${String(msg)}`.replace(/[\r\n]+/g, ' ').slice(0, 400));
+    flush_console_capture();
+    beaconed = true;
+  }
+  cache_log_queue.push({ prefix, msg, shown, beaconed });
 }
 function flush_cache_log() {
   try {
     while (cache_log_queue.length) {
       const entry = cache_log_queue.shift();
       if (entry.shown) {
-        // Already rendered directly; only feed the beacon capture buffer.
-        if (CONSOLE_CAPTURE) {
+        // Already rendered directly; only feed the beacon capture buffer if it
+        // was not already beaconed above.
+        if (CONSOLE_CAPTURE && !entry.beaconed) {
           console_lines.push(`${entry.prefix} ${String(entry.msg)}`.replace(/[\r\n]+/g, ' ').slice(0, 400));
         }
         continue;
@@ -156,10 +199,179 @@ function appcache_status_ready(cache) {
 function set_cache_state(state, text) {
   try {
     const el = document.getElementById('cache-status');
-    if (!el) return;
-    el.dataset.state = state;
-    el.textContent = text;
+    if (el) {
+      el.dataset.state = state;
+      el.textContent = text;
+    }
+    const btn = document.getElementById('recache-btn');
+    if (btn) btn.classList.toggle('needs-recache', state === 'error');
   } catch (ignore) {}
+}
+
+let recache_busy = false;
+function set_recache_busy(busy) {
+  try {
+    const btn = document.getElementById('recache-btn');
+    if (!btn) return;
+    btn.disabled = !!busy;
+    btn.classList.toggle('is-busy', !!busy);
+    btn.textContent = busy ? '\u21BB RECACHING\u2026' : '\u21BB RE-CACHE';
+  } catch (ignore) {}
+}
+function init_recache_button() {
+  try {
+    const btn = document.getElementById('recache-btn');
+    if (!btn) return;
+    btn.addEventListener('click', () => { force_recache(); });
+  } catch (ignore) {}
+}
+
+// Wait for a user-triggered applicationCache.update() to finish. Unlike
+// wait_for_appcache(), this does NOT short-circuit on an already-ready cache:
+// the update check needs to run so changed entries are re-downloaded (and a
+// previous error/obsolete state can clear).
+function recache_appcache() {
+  return new Promise((resolve) => {
+    let cache;
+    try { cache = window.applicationCache; } catch (e) { resolve({ ok: false, reason: 'no-appcache' }); return; }
+    if (!cache) { resolve({ ok: false, reason: 'no-appcache' }); return; }
+
+    let done = false;
+    let downloading = false;
+    let timer = null;
+    const listeners = [];
+    const on = (name, fn) => { try { cache.addEventListener(name, fn, false); listeners.push([name, fn]); } catch (e) {} };
+    const finish = (result) => {
+      if (done) return;
+      done = true;
+      if (timer) clearTimeout(timer);
+      for (const [name, fn] of listeners) {
+        try { cache.removeEventListener(name, fn, false); } catch (e) {}
+      }
+      resolve(result);
+    };
+    const swapIfNeeded = () => {
+      try { if (cache.status === cache.UPDATEREADY) cache.swapCache(); } catch (e) {}
+    };
+    const mark_ready = (reason) => { swapIfNeeded(); finish({ ok: true, reason }); };
+
+    on('checking', () => { set_cache_state('caching', 'CACHE: CHECKING\u2026'); });
+    on('downloading', () => { downloading = true; set_cache_state('caching', 'CACHE: RECACHING\u2026'); });
+    on('progress', (ev) => {
+      try {
+        if (ev && ev.total > 0) {
+          set_cache_state('caching', `CACHE: ${Math.min(99, Math.round(ev.loaded * 100 / ev.total))}%`);
+        }
+      } catch (e) {}
+    });
+    on('cached', () => mark_ready('cached'));
+    on('noupdate', () => mark_ready('noupdate'));
+    on('updateready', () => mark_ready('updateready'));
+    on('error', () => finish({ ok: false, reason: downloading ? 'download-failed' : 'manifest-check-failed' }));
+    on('obsolete', () => finish({ ok: false, reason: 'obsolete', reload: true }));
+    timer = setTimeout(() => finish({ ok: false, reason: 'timeout' }), 90000);
+
+    let status = -1;
+    try { status = cache.status; } catch (e) {}
+    if (status === 5) {
+      // OBSOLETE caches cannot be updated in place; a reload starts fresh.
+      finish({ ok: false, reason: 'obsolete', reload: true });
+      return;
+    }
+    try {
+      if (status === 2 || status === 3) { try { cache.abort(); } catch (e) {} downloading = false; }
+      cache.update();
+    } catch (e) {
+      finish({ ok: false, reason: 'update-exception' });
+    }
+  });
+}
+
+async function force_recache() {
+  if (recache_busy) return;
+  recache_busy = true;
+  set_recache_busy(true);
+  try {
+    cache_log('[+]', 'Recache: clearing and re-downloading the offline cache\u2026');
+    set_status('Recaching\u2026');
+
+    if (sw_supported()) {
+      set_cache_state('caching', 'CACHE: RECACHING\u2026');
+      let mode = 'offline';
+      try { if (window.localStorage.getItem(CACHE_MODE_KEY) === 'online') mode = 'online'; } catch (e) {}
+      const worker = await get_ready_worker(8000);
+      let result = null;
+      if (worker) {
+        result = await sw_request(worker, { type: 'RECACHE', mode }, 120000);
+        if (result && result.ok === false && result.error) {
+          cache_log('[!]', `Recache: service worker error (${result.error}).`);
+        }
+      }
+      if (!result || !result.ok) {
+        // Fallback: clear Cache Storage from the page, then ask the worker to refill.
+        try {
+          const keys = await caches.keys();
+          await Promise.all(keys.map((k) => caches.delete(k)));
+        } catch (e) {}
+        if (worker) result = await sw_request(worker, { type: 'RECACHE', mode }, 120000);
+      }
+      if (result && result.ok) {
+        appcache_failed = false;
+        set_cache_state('ready', 'CACHE: READY');
+        cache_log('[+]', `Recache: \u2713 cached ${result.cached}/${result.total} assets.`);
+        set_status('Cache ready');
+        return;
+      }
+      appcache_failed = true;
+      set_cache_state('error', 'CACHE: FAILED');
+      cache_log('[!]', 'Recache: failed to cache every asset \u2014 check the connection and press RE-CACHE again.');
+      set_status('Cache failed');
+      return;
+    }
+
+    if (appcache_supported()) {
+      appcache_failed = false;
+      if (!document.documentElement.getAttribute('manifest')) {
+        try { document.documentElement.setAttribute('manifest', 'cache.appcache'); } catch (e) {}
+        set_cache_state('caching', 'CACHE: RECACHING\u2026');
+        cache_log('[+]', 'Recache: manifest attribute restored \u2014 reloading page\u2026');
+        setTimeout(() => window.location.reload(), 400);
+        return;
+      }
+      set_cache_state('caching', 'CACHE: RECACHING\u2026');
+      const result = await recache_appcache();
+      if (result.ok) {
+        appcache_failed = false;
+        set_cache_state('ready', 'CACHE: READY');
+        cache_log('[+]', `Recache: \u2713 AppCache ready (${result.reason}).`);
+        set_status('Cache ready');
+        return;
+      }
+      const reason = result.reason || 'unknown';
+      if (result.reload || reason === 'obsolete') {
+        set_cache_state('caching', 'CACHE: RELOADING\u2026');
+        cache_log('[+]', 'Recache: AppCache was obsolete \u2014 reloading page to start a fresh cache\u2026');
+        setTimeout(() => window.location.reload(), 500);
+        return;
+      }
+      appcache_failed = true;
+      set_cache_state('error', reason === 'timeout' ? 'CACHE: TIMEOUT' : 'CACHE: FAILED');
+      cache_log('[!]', `Recache: AppCache failed (${reason}) \u2014 check the host and press RE-CACHE again.`);
+      set_status(reason === 'timeout' ? 'Cache timeout' : 'Cache failed');
+      return;
+    }
+
+    set_cache_state('unsupported', 'CACHE: N/A');
+    cache_log('[!]', 'Recache: offline caching is not supported by this browser.');
+  } catch (e) {
+    appcache_failed = true;
+    set_cache_state('error', 'CACHE: FAILED');
+    cache_log('[!]', `Recache failed (${e && e.message ? e.message : e}).`);
+    set_status('Cache failed');
+  } finally {
+    recache_busy = false;
+    set_recache_busy(false);
+  }
 }
 
 function update_net_state() {
@@ -576,6 +788,7 @@ async function prepare_offline_mode() {
 //#region Bootstrap
 async function main() {
   init_cache_status();
+  init_recache_button();
   await refresh_cache_pill();
   cache_log('[+]', `Cache APIs: sw=${sw_supported()} appcache=${appcache_supported()} idb=${typeof indexedDB !== 'undefined'} ls=${typeof localStorage !== 'undefined'}`);
 
@@ -601,6 +814,7 @@ async function main() {
 
   await load_script('src/core.js');
   logger.init();
+  install_console_capture();
   flush_cache_log();
 
   version.init();
@@ -659,6 +873,7 @@ async function main() {
 
   if (!result.ok) {
     logger.error(`verdict: ${result.verdict}`);
+    flush_console_capture();
     retry_after_failure(result.verdict);
     return;
   }
@@ -670,6 +885,7 @@ async function main() {
   } catch (e) {
     logger.log('[!]', `Payload Manager: ${e && e.message ? e.message : String(e)}`);
   }
+  flush_console_capture();
 }
 //#endregion
 
@@ -807,17 +1023,6 @@ function elfldr_get(url, timeout_ms) {
   });
 }
 
-function elfldr_url(host, payloadUrl) {
-  return `http://${host}:${ELFLDR_PORT}/?uri=${encodeURIComponent(payloadUrl)}`;
-}
-
-function on_payload_manager_sent(how) {
-  logger.info(`Payload Manager: pldmgr.elf handed to elfldr (${how})`);
-  logger.info(`Payload Manager dashboard: http://127.0.0.1:${PLDMGR_MENU_PORT}`);
-  set_status('Jailbroken \u00b7 Payload Manager');
-  show_pldmgr_link(false);
-}
-
 async function launch_payload_manager() {
   const payload = pldmgr_elf_data();
   if (!payload) {
@@ -840,27 +1045,49 @@ async function launch_payload_manager() {
         logger.info(`Payload Manager: sent pldmgr.elf directly to elfldr via native loopback (${payload.bytes.length} bytes)`);
         logger.info(`Payload Manager dashboard: http://127.0.0.1:${PLDMGR_MENU_PORT}`);
         set_status('Jailbroken \u00b7 Payload Manager');
-        show_pldmgr_link(false);
+        show_pldmgr_link();
         return;
       } catch (e) {
         native_error = e && e.message ? e.message : String(e);
         await new Promise((resolve) => setTimeout(resolve, 300));
       }
     }
-    logger.log('[!]', `Payload Manager: native loopback upload failed (${native_error}); trying loopback XHR.`);
+    logger.log('[!]', `Payload Manager: native loopback upload failed (${native_error}); trying host relay.`);
   }
 
-  // First try a loopback XHR (elfldr answers GET /?uri= with 200 + CORS *).
-  // elfldr may still be binding 9021 right after the native stage returns, so
-  // retry across both loopback names. Failures are advisory: [!] does not trip
-  // the restart banner or mark the chain failed.
-  const deadline = Date.now() + 8000;
+  // Preferred path when the host server is reachable: the local server's
+  // same-origin /pldmgr-autoload endpoint
+  // forwards the GET to the console's own IP:9021. An HTTPS page cannot XHR
+  // directly to http://127.0.0.1:9021 (WebKit blocks it as mixed content), so
+  // let the host relay it instead. Only the local .serve/ servers provide this.
+  const relayUrl = window.location.origin + '/pldmgr-autoload';
+  try {
+    if (await elfldr_get(relayUrl, 17000)) {
+      logger.info(`Payload Manager: sent pldmgr.elf to elfldr via ${relayUrl}`);
+      logger.info(`Payload Manager dashboard: http://127.0.0.1:${PLDMGR_MENU_PORT}`);
+      set_status('Jailbroken \u00b7 Payload Manager');
+      show_pldmgr_link();
+      return;
+    }
+  } catch (e) {
+    logger.log('[!]', 'Payload Manager: same-origin relay unavailable, trying elfldr directly.');
+  }
+
+  // Fallback for generic static hosts: ask elfldr on loopback directly. It may
+  // still be binding 9021 right after the native stage returns, so retry briefly
+  // across both loopback names. Failures are advisory: [!] does not trip the
+  // restart banner or mark the chain failed.
+  const deadline = Date.now() + 6000;
   let lastError = 'no response';
   while (Date.now() < deadline) {
     for (const host of ELFLDR_HOSTS) {
+      const url = `http://${host}:${ELFLDR_PORT}/?uri=${encodeURIComponent(payloadUrl)}`;
       try {
-        if (await elfldr_get(elfldr_url(host, payloadUrl), 1500)) {
-          on_payload_manager_sent(`xhr ${host}:${ELFLDR_PORT}`);
+        if (await elfldr_get(url, 1500)) {
+          logger.info(`Payload Manager: sent pldmgr.elf to elfldr at ${host}:${ELFLDR_PORT}`);
+          logger.info(`Payload Manager dashboard: http://127.0.0.1:${PLDMGR_MENU_PORT}`);
+          set_status('Jailbroken \u00b7 Payload Manager');
+          show_pldmgr_link();
           return;
         }
       } catch (e) {
@@ -869,32 +1096,22 @@ async function launch_payload_manager() {
     }
     await new Promise((resolve) => setTimeout(resolve, 400));
   }
-
-  // Hosted on a static server (GitHub Pages): WebKit may block the loopback
-  // XHR as mixed content / local network access. A link navigation is not a
-  // subresource request, so it is allowed; tapping it makes elfldr fetch
-  // pldmgr.elf from this host and launch it. Keep the page (and its dashboard
-  // link) alive by opening the elfldr request in a new tab.
-  logger.log('[!]', `Payload Manager: loopback request blocked (${lastError}).`);
-  logger.log('[!]', 'Payload Manager: tap the link below to load it.');
-  show_pldmgr_link(true, elfldr_url('127.0.0.1', payloadUrl));
+  logger.log('[!]', `Payload Manager: could not reach elfldr on 127.0.0.1:${ELFLDR_PORT} (${lastError}).`);
+  logger.log('[!]', 'Send pldmgr.elf manually: python3 payload_sender.py 127.0.0.1 9021 pldmgr.elf');
 }
 
-function show_pldmgr_link(needsTap, requestUrl) {
+function show_pldmgr_link() {
   try {
     const el = document.getElementById('pldmgr-link');
     if (!el) return;
-    const dash =
-      `dashboard: <a href="http://127.0.0.1:${PLDMGR_MENU_PORT}" target="_blank" rel="noopener">http://127.0.0.1:${PLDMGR_MENU_PORT}</a>`;
-    if (needsTap && requestUrl) {
-      el.innerHTML =
-        `Payload Manager: <a href="${requestUrl}" target="_blank" rel="noopener">tap here to load pldmgr.elf</a> &middot; ${dash}`;
-    } else {
-      el.innerHTML = `Payload Manager: ${dash}`;
-    }
+    el.innerHTML =
+      `Payload Manager: <a href="http://127.0.0.1:${PLDMGR_MENU_PORT}" target="_blank" rel="noopener">http://127.0.0.1:${PLDMGR_MENU_PORT}</a>`;
     el.hidden = false;
   } catch (ignore) {}
 }
 //#endregion
 
-main().catch((error) => logger.error((error && error.stack) || error));
+main().catch((error) => {
+  logger.error((error && error.stack) || error);
+  flush_console_capture();
+});
