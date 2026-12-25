@@ -59,19 +59,21 @@ function load_script(src) {
 }
 //#endregion
 
-//#region Offline cache status + gate
-// Visible CACHE / ONLINE-OFFLINE pills under the progress bar. On first load the
-// exploit waits until the service worker has precached the whole site, so a
-// successful run also guarantees an offline-ready cache. Later loads are served
-// from that cache and the gate resolves immediately.
+//#region Offline cache status + run-mode gate
+// Visible CACHE / ONLINE-OFFLINE pills and an ONLINE/OFFLINE mode picker. The
+// exploit waits for the user's choice, then:
+//   online  -> network-first (fresh assets from the host)
+//   offline -> cache-first: reuse an existing complete cache, otherwise cache
+//              the whole site into browser Cache Storage first, then run.
 const CACHE_REQUIRED = [
   'index.html', 'styles.css', 'logo.jpeg', 'elfldr.elf', 'pldmgr.elf',
   'src/core.js', 'src/firmware/supported.js', 'src/webkit/arw.js',
   'src/webkit/fontranges-entry.js', 'src/native/boot.fast.js',
   'src/native/rop.js', 'src/native/call.js', 'src/native/arena.js', 'src/userland.js',
 ];
+const CACHE_MODE_KEY = 'foxgear_run_mode';
 
-// Cache gate runs before core.js loads, so buffer its log lines until the
+// The mode gate runs before core.js loads, so buffer its log lines until the
 // console logger exists.
 const cache_log_queue = [];
 function cache_log(prefix, msg) {
@@ -88,6 +90,10 @@ function flush_cache_log() {
       logger.log(entry[0], entry[1]);
     }
   } catch (ignore) {}
+}
+
+function sw_supported() {
+  return typeof navigator !== 'undefined' && 'serviceWorker' in navigator && typeof caches !== 'undefined';
 }
 
 function set_cache_state(state, text) {
@@ -109,23 +115,10 @@ function update_net_state() {
   } catch (ignore) {}
 }
 
-function init_cache_status() {
-  update_net_state();
-  try {
-    window.addEventListener('online', update_net_state);
-    window.addEventListener('offline', update_net_state);
-  } catch (ignore) {}
-  if (typeof navigator === 'undefined' || !('serviceWorker' in navigator) || typeof caches === 'undefined') {
-    set_cache_state('unsupported', 'CACHE: N/A');
-  } else {
-    set_cache_state('checking', 'CACHE: CHECKING…');
-  }
-}
-
 async function missing_cached_assets() {
   const hits = await Promise.all(CACHE_REQUIRED.map((u) => {
     try {
-      return caches.match(new URL(u, window.location.href).href).catch(() => null);
+      return caches.match(new URL(u, window.location.href).href, { ignoreSearch: true }).catch(() => null);
     } catch (e) {
       return Promise.resolve(null);
     }
@@ -133,17 +126,158 @@ async function missing_cached_assets() {
   return CACHE_REQUIRED.filter((u, i) => !hits[i]);
 }
 
-async function wait_for_cache() {
-  if (typeof navigator === 'undefined' || !('serviceWorker' in navigator) || typeof caches === 'undefined') {
+async function refresh_cache_pill() {
+  if (!sw_supported()) {
     set_cache_state('unsupported', 'CACHE: N/A');
-    cache_log('[!]', 'Cache: service workers not supported — running without offline cache.');
+    return;
+  }
+  try {
+    const missing = await missing_cached_assets();
+    if (missing.length === 0) set_cache_state('ready', 'CACHE: READY');
+    else if (missing.length === CACHE_REQUIRED.length) set_cache_state('empty', 'CACHE: EMPTY');
+    else set_cache_state('empty', `CACHE: ${missing.length} MISSING`);
+  } catch (e) {
+    set_cache_state('error', 'CACHE: FAILED');
+  }
+}
+
+function init_cache_status() {
+  update_net_state();
+  try {
+    window.addEventListener('online', update_net_state);
+    window.addEventListener('offline', update_net_state);
+  } catch (ignore) {}
+  if (!sw_supported()) set_cache_state('unsupported', 'CACHE: N/A');
+  else set_cache_state('checking', 'CACHE: CHECKING…');
+}
+
+function delay_value(ms) {
+  return new Promise((resolve) => setTimeout(() => resolve(null), ms));
+}
+
+function sw_request(worker, msg, timeoutMs) {
+  return new Promise((resolve) => {
+    if (!worker) { resolve(null); return; }
+    let timer = null;
+    let done = false;
+    const finish = (value) => {
+      if (done) return;
+      done = true;
+      if (timer) clearTimeout(timer);
+      resolve(value);
+    };
+    try {
+      const channel = new MessageChannel();
+      timer = setTimeout(() => finish(null), timeoutMs);
+      channel.port1.onmessage = (event) => finish(event.data);
+      worker.postMessage(msg, [channel.port2]);
+    } catch (e) {
+      finish(null);
+    }
+  });
+}
+
+async function get_ready_worker(timeoutMs) {
+  if (!sw_supported()) return null;
+  const reg = await Promise.race([
+    window.__sw_registration || navigator.serviceWorker.register('sw.js').catch(() => null),
+    delay_value(timeoutMs || 8000),
+  ]);
+  if (!reg) return null;
+  const ready = await Promise.race([
+    navigator.serviceWorker.ready,
+    delay_value(Math.max(timeoutMs || 8000, 5000)),
+  ]);
+  if (!ready) return null;
+  return navigator.serviceWorker.controller || ready.active || null;
+}
+
+function set_mode_ui(mode, locked) {
+  for (const m of ['online', 'offline']) {
+    const btn = document.getElementById('mode-' + m);
+    if (!btn) continue;
+    const on = m === mode;
+    btn.classList.toggle('is-active', on);
+    btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    btn.disabled = !!locked || (m === 'offline' && !sw_supported());
+  }
+}
+
+function choose_run_mode(force_prompt) {
+  return new Promise((resolve) => {
+    const params = new URLSearchParams(window.location.search);
+    const is_retry = params.has('retry');
+    let saved = null;
+    try { saved = window.localStorage.getItem(CACHE_MODE_KEY); } catch (e) {}
+    if (saved !== 'online' && saved !== 'offline') saved = null;
+
+    const lab = document.getElementById('progress-label');
+    const onlineBtn = document.getElementById('mode-online');
+    const offlineBtn = document.getElementById('mode-offline');
+
+    const finish = (mode) => {
+      try { window.localStorage.setItem(CACHE_MODE_KEY, mode); } catch (e) {}
+      set_mode_ui(mode, true);
+      if (lab) lab.textContent = mode === 'online' ? 'Mode: online' : 'Mode: offline';
+      resolve(mode);
+    };
+
+    // Auto-retry reloads reuse the previously chosen mode without asking again.
+    if (!force_prompt && is_retry && saved) {
+      finish(saved);
+      return;
+    }
+
+    set_mode_ui(saved, false);
+    if (lab) lab.textContent = 'Choose run mode';
+    set_status('Select mode');
+
+    const onOnline = () => { cleanup(); finish('online'); };
+    const onOffline = () => { cleanup(); finish('offline'); };
+    function cleanup() {
+      if (onlineBtn) onlineBtn.removeEventListener('click', onOnline);
+      if (offlineBtn) offlineBtn.removeEventListener('click', onOffline);
+    }
+    if (onlineBtn) onlineBtn.addEventListener('click', onOnline);
+    if (offlineBtn) offlineBtn.addEventListener('click', onOffline);
+  });
+}
+
+async function prepare_online_mode() {
+  cache_log('[+]', 'Mode: online — loading fresh assets from the host…');
+  set_status('Mode: online');
+  if (sw_supported()) {
+    try {
+      const worker = await get_ready_worker(8000);
+      if (worker) await sw_request(worker, { type: 'SET_MODE', mode: 'online' }, 2500);
+    } catch (e) {}
+    await refresh_cache_pill();
+  } else {
+    set_cache_state('unsupported', 'CACHE: N/A');
+  }
+  return true;
+}
+
+async function prepare_offline_mode() {
+  if (!sw_supported()) {
+    set_cache_state('unsupported', 'CACHE: N/A');
+    cache_log('[!]', 'Cache: service workers are not supported — offline mode unavailable.');
+    set_status('Offline unavailable');
     return false;
   }
-  const timeout = (ms) => new Promise((resolve) => setTimeout(() => resolve(null), ms));
+  const timeout = delay_value;
   try {
-    set_status('Caching site…');
-    set_cache_state('caching', 'CACHE: CACHING…');
-    cache_log('[+]', 'Cache: preparing offline copy of the site…');
+    // If a complete cache already exists, just run the jailbreak from it.
+    const had_complete = (await missing_cached_assets()).length === 0;
+    if (had_complete) {
+      set_cache_state('ready', 'CACHE: READY');
+      cache_log('[+]', 'Cache: existing offline copy found — running from cache.');
+      set_status('Mode: offline');
+    } else {
+      set_cache_state('caching', 'CACHE: CACHING…');
+      cache_log('[+]', 'Mode: offline — caching site to browser storage…');
+      set_status('Caching site…');
+    }
 
     const reg = await Promise.race([
       window.__sw_registration || navigator.serviceWorker.register('sw.js').catch(() => null),
@@ -151,34 +285,65 @@ async function wait_for_cache() {
     ]);
     if (!reg) {
       set_cache_state('unsupported', 'CACHE: UNAVAILABLE');
-      cache_log('[!]', 'Cache: service worker registration failed — continuing online-only.');
-      set_status('Running');
+      cache_log('[!]', 'Cache: service worker registration failed — cannot run offline.');
+      set_status('Offline unavailable');
       return false;
     }
 
     const ready = await Promise.race([navigator.serviceWorker.ready, timeout(30000)]);
     if (!ready) {
       set_cache_state('error', 'CACHE: TIMEOUT');
-      cache_log('[!]', 'Cache: timed out precaching — continuing anyway.');
-      set_status('Running');
+      cache_log('[!]', 'Cache: timed out waiting for offline cache.');
+      set_status('Offline timeout');
       return false;
     }
 
-    const missing = await missing_cached_assets();
+    if (!navigator.serviceWorker.controller) {
+      await Promise.race([
+        new Promise((resolve) => {
+          try {
+            navigator.serviceWorker.addEventListener('controllerchange', resolve, { once: true });
+          } catch (e) {
+            resolve();
+          }
+        }),
+        timeout(3000),
+      ]);
+    }
+
+    const worker = navigator.serviceWorker.controller || ready.active || null;
+    if (worker) await sw_request(worker, { type: 'SET_MODE', mode: 'offline' }, 2000);
+
+    let missing = await missing_cached_assets();
+    if (missing.length > 0) {
+      if (!had_complete) {
+        set_cache_state('caching', 'CACHE: CACHING…');
+        set_status('Caching site…');
+      }
+      const result = worker ? await sw_request(worker, { type: 'PRECACHE' }, 60000) : null;
+      missing = await missing_cached_assets();
+      if (missing.length > 0 && result && result.error) {
+        cache_log('[!]', `Cache: precache error (${result.error}).`);
+      }
+    }
+
     if (missing.length === 0) {
       set_cache_state('ready', 'CACHE: READY');
-      cache_log('[+]', '✓ Cache: site cached — offline jailbreak ready.');
-      set_status('Running');
+      if (!had_complete) {
+        cache_log('[+]', `✓ Cache: site cached (${CACHE_REQUIRED.length}/${CACHE_REQUIRED.length}) — running offline jailbreak.`);
+      }
+      set_status('Mode: offline');
       return true;
     }
+
     set_cache_state('error', `CACHE: ${missing.length} MISSING`);
-    cache_log('[!]', `Cache: missing ${missing.length} asset(s) (${missing.slice(0, 3).join(', ')}) — continuing anyway.`);
-    set_status('Running');
+    cache_log('[!]', `Cache: could not cache ${missing.length} asset(s) (${missing.slice(0, 3).join(', ')}).`);
+    set_status('Cache failed');
     return false;
   } catch (e) {
     set_cache_state('error', 'CACHE: FAILED');
-    cache_log('[!]', `Cache: precache failed (${e && e.message ? e.message : e}) — continuing anyway.`);
-    set_status('Running');
+    cache_log('[!]', `Cache: offline setup failed (${e && e.message ? e.message : e}).`);
+    set_status('Cache failed');
     return false;
   }
 }
@@ -186,10 +351,28 @@ async function wait_for_cache() {
 
 //#region Bootstrap
 async function main() {
-  // Cache-first: wait for the precache to be ready before loading ANY exploit
-  // script (including core.js), so the chain always runs from the cached copy.
   init_cache_status();
-  await wait_for_cache();
+  await refresh_cache_pill();
+
+  // Wait for the user to choose how this run loads: online (fresh from the
+  // host) or offline (existing cache, otherwise cache the site first).
+  let mode = null;
+  let first_attempt = true;
+  while (!mode) {
+    const chosen = await choose_run_mode(!first_attempt);
+    first_attempt = false;
+    let ok = false;
+    if (chosen === 'online') ok = await prepare_online_mode();
+    else ok = await prepare_offline_mode();
+    if (ok) {
+      mode = chosen;
+      break;
+    }
+    cache_log('[!]', chosen === 'offline'
+      ? 'Cache: offline mode is unavailable — pick ONLINE or try again.'
+      : 'Online mode could not be prepared — pick a mode.');
+  }
+  cache_log('[+]', `Run mode: ${mode.toUpperCase()}.`);
 
   await load_script('src/core.js');
   logger.init();

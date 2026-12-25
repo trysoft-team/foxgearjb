@@ -1,24 +1,20 @@
-// Fox Gear offline cache.
+// Fox Gear offline cache + run-mode router.
 //
-// On the first (online) load this service worker precaches the whole chain —
-// the HTML/CSS/logo, every src/*.js, and the ELF payloads the native stage
-// fetches — then serves them from cache on later loads, so the PS5 can run the
-// jailbreak without the host being reachable.
+// Modes (stored in Cache Storage under MODE_KEY, set by the page's mode picker):
+//   - offline (default): cache-first. The whole chain is precached in ASSETS;
+//     navigations and static assets are served from cache, network only on miss.
+//   - online: network-first. Fresh assets come from the host, cache is fallback.
 //
-// Two things it specifically handles:
-//   1. The chain loads scripts with ?v=<timestamp> cache-busting; the fetch
-//      handler matches with ignoreSearch so a cached copy is reused regardless
-//      of the query string.
-//   2. The native stage fetches elfldr.elf with a raw synchronous XHR; that is
-//      a normal GET, so it is served from cache too.
-//
-// Bump CACHE when the site changes to force a re-cache.
+// The page loads with a service worker that precaches every asset; the native
+// stage fetches elfldr.elf with a raw GET, which is intercepted here too. The
+// chain appends ?v=<timestamp> cache-busting, handled via ignoreSearch.
 
-const CACHE = 'foxgear-v3';
+const CACHE = 'foxgear-v4';
 const SCOPE_URL = new URL('./', self.location).href;
 const SCOPE_PATH = new URL('./', self.location).pathname;
 const INDEX_URL = new URL('index.html', self.location).href;
 const AUTOLOAD_PATH = new URL('pldmgr-autoload', self.location).pathname;
+const MODE_KEY = new URL('__foxgear_mode__', self.location).href;
 
 const ASSETS = [
   './',
@@ -52,6 +48,55 @@ const ASSETS = [
   './src/userland.js',
 ];
 
+function asset_url(rel) {
+  return new URL(rel, self.location).href;
+}
+
+async function get_mode() {
+  try {
+    const cache = await caches.open(CACHE);
+    const res = await cache.match(MODE_KEY);
+    if (!res) return 'offline';
+    const mode = (await res.text()).trim();
+    return mode === 'online' ? 'online' : 'offline';
+  } catch (e) {
+    return 'offline';
+  }
+}
+
+async function set_mode(mode) {
+  const cache = await caches.open(CACHE);
+  await cache.put(MODE_KEY, new Response(mode === 'online' ? 'online' : 'offline'));
+}
+
+// Fill any missing ASSETS in the cache (cache-first: never re-downloads entries
+// that are already cached). Returns a summary used by the page status pill.
+async function ensure_precache() {
+  const cache = await caches.open(CACHE);
+  const missing = [];
+  for (const rel of ASSETS) {
+    const abs = asset_url(rel);
+    if (!(await cache.match(abs))) missing.push(abs);
+  }
+  for (const abs of missing) {
+    const resp = await fetch(new Request(abs, { cache: 'no-store' }));
+    if (!resp || resp.status !== 200) {
+      throw new Error(`HTTP ${resp ? resp.status : 'error'} for ${abs}`);
+    }
+    await cache.put(abs, resp.clone());
+  }
+  const still = [];
+  for (const rel of ASSETS) {
+    if (!(await cache.match(asset_url(rel)))) still.push(rel);
+  }
+  return {
+    ok: still.length === 0,
+    total: ASSETS.length,
+    cached: ASSETS.length - still.length,
+    missing: still,
+  };
+}
+
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(CACHE)
@@ -68,6 +113,28 @@ self.addEventListener('activate', (event) => {
   );
 });
 
+self.addEventListener('message', (event) => {
+  const data = event.data || {};
+  const port = event.ports && event.ports[0];
+  const respond = (payload) => {
+    try { if (port) port.postMessage(payload); } catch (e) {}
+  };
+  if (data.type === 'SET_MODE') {
+    const mode = data.mode === 'online' ? 'online' : 'offline';
+    event.waitUntil(
+      set_mode(mode)
+        .then(() => respond({ ok: true, mode }))
+        .catch((e) => respond({ ok: false, error: String(e) }))
+    );
+  } else if (data.type === 'PRECACHE') {
+    event.waitUntil(
+      ensure_precache()
+        .then(respond)
+        .catch((e) => respond({ ok: false, error: String(e) }))
+    );
+  }
+});
+
 self.addEventListener('fetch', (event) => {
   const req = event.request;
   const url = new URL(req.url);
@@ -77,37 +144,72 @@ self.addEventListener('fetch', (event) => {
   if (url.origin !== self.location.origin) return;
   if (url.pathname === AUTOLOAD_PATH) return;
 
-  // Navigations: redirect any non-root path to the site root (the User's Guide
-  // asks for /document/<lang>/ps5/), then serve the cached shell. Redirecting
-  // to the root is required so the chain's relative src/... paths resolve from
-  // the site root (or the /foxgearjb/ scope on GitHub Pages).
-  if (req.mode === 'navigate') {
-    const path = new URL(req.url).pathname;
-    if (path !== SCOPE_PATH && path !== SCOPE_PATH + 'index.html') {
-      event.respondWith(
-        Promise.resolve(Response.redirect(SCOPE_URL, 302))
-      );
-      return;
-    }
-    event.respondWith(
-      caches.match(INDEX_URL).then((hit) => hit || fetch(req))
-    );
-    return;
-  }
+  event.respondWith((async () => {
+    const mode = await get_mode();
 
-  // Static assets: cache-first, ignoring the ?v= cache-busting query.
-  event.respondWith(
-    caches.match(req, { ignoreSearch: true }).then((hit) => {
-      if (hit) return hit;
-      return fetch(req)
-        .then((resp) => {
+    // Navigations: redirect any non-root path to the site root (the User's
+    // Guide asks for /document/<lang>/ps5/), then serve the shell. Redirecting
+    // to root keeps the chain's relative src/... paths resolving correctly
+    // (including the /foxgearjb/ scope on GitHub Pages).
+    if (req.mode === 'navigate') {
+      const path = new URL(req.url).pathname;
+      if (path !== SCOPE_PATH && path !== SCOPE_PATH + 'index.html') {
+        return Response.redirect(SCOPE_URL, 302);
+      }
+      if (mode === 'online') {
+        try {
+          const resp = await fetch(req);
           if (resp && resp.status === 200) {
             const copy = resp.clone();
-            caches.open(CACHE).then((cache) => cache.put(req, copy));
+            caches.open(CACHE).then((cache) => cache.put(INDEX_URL, copy));
           }
           return resp;
-        })
-        .catch(() => caches.match(req, { ignoreSearch: true }));
-    })
-  );
+        } catch (e) {
+          const hit = await caches.match(INDEX_URL);
+          return hit || Response.error();
+        }
+      }
+      const hit = await caches.match(INDEX_URL);
+      if (hit) return hit;
+      try {
+        const resp = await fetch(req);
+        if (resp && resp.status === 200) {
+          const copy = resp.clone();
+          caches.open(CACHE).then((cache) => cache.put(INDEX_URL, copy));
+        }
+        return resp;
+      } catch (e) {
+        return Response.error();
+      }
+    }
+
+    if (mode === 'online') {
+      try {
+        const resp = await fetch(req);
+        if (resp && resp.status === 200) {
+          const copy = resp.clone();
+          caches.open(CACHE).then((cache) => cache.put(req, copy));
+        }
+        return resp;
+      } catch (e) {
+        const hit = await caches.match(req, { ignoreSearch: true });
+        return hit || Response.error();
+      }
+    }
+
+    // Offline mode: cache-first, ignoring the ?v= cache-busting query.
+    const hit = await caches.match(req, { ignoreSearch: true });
+    if (hit) return hit;
+    try {
+      const resp = await fetch(req);
+      if (resp && resp.status === 200) {
+        const copy = resp.clone();
+        caches.open(CACHE).then((cache) => cache.put(req, copy));
+      }
+      return resp;
+    } catch (e) {
+      const fallback = await caches.match(req, { ignoreSearch: true });
+      return fallback || Response.error();
+    }
+  })());
 });
