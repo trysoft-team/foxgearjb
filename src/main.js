@@ -44,7 +44,9 @@ function load_script(src) {
       script.remove();
     }
 
-    script.src = src.includes('?') ? src : `${src}?v=${CACHE_TAG}`;
+    // AppCache matches manifest URLs exactly (no query string), so skip the
+    // cache-busting query there; HTTP no-cache + manifest version handles updates.
+    script.src = (src.includes('?') || appcache_supported()) ? src : `${src}?v=${CACHE_TAG}`;
     script.onload = () => {
       cleanup();
       resolve();
@@ -123,6 +125,34 @@ function sw_supported() {
   return typeof navigator !== 'undefined' && 'serviceWorker' in navigator && typeof caches !== 'undefined';
 }
 
+// PS5's WebKit has no Service Worker / Cache Storage, but it does support the
+// legacy HTML5 AppCache (manifest="cache.appcache"). That is the offline path
+// used by ps5-webkit-autoloader and works on the console.
+function appcache_supported() {
+  try {
+    return typeof window !== 'undefined' && !!window.applicationCache &&
+      typeof window.applicationCache.addEventListener === 'function';
+  } catch (e) {
+    return false;
+  }
+}
+
+function offline_supported() {
+  return sw_supported() || appcache_supported();
+}
+
+// AppCache status constants (HTML spec): UNCACHED 0, IDLE 1, CHECKING 2,
+// DOWNLOADING 3, UPDATEREADY 4, OBSOLETE 5. IDLE/UPDATEREADY mean the manifest
+// has been checked and the cache is complete.
+function appcache_status_ready(cache) {
+  try {
+    const s = cache.status;
+    return s === 1 || s === 4;
+  } catch (e) {
+    return false;
+  }
+}
+
 function set_cache_state(state, text) {
   try {
     const el = document.getElementById('cache-status');
@@ -153,19 +183,38 @@ async function missing_cached_assets() {
   return CACHE_REQUIRED.filter((u, i) => !hits[i]);
 }
 
-async function refresh_cache_pill() {
-  if (!sw_supported()) {
-    set_cache_state('unsupported', 'CACHE: N/A');
-    return;
-  }
+let appcache_failed = false;
+function appcache_pill() {
+  if (appcache_failed) { set_cache_state('error', 'CACHE: FAILED'); return; }
   try {
-    const missing = await missing_cached_assets();
-    if (missing.length === 0) set_cache_state('ready', 'CACHE: READY');
-    else if (missing.length === CACHE_REQUIRED.length) set_cache_state('empty', 'CACHE: EMPTY');
-    else set_cache_state('empty', `CACHE: ${missing.length} MISSING`);
+    const cache = window.applicationCache;
+    const s = cache.status;
+    if (appcache_status_ready(cache)) set_cache_state('ready', 'CACHE: READY');
+    else if (s === 2 || s === 3) set_cache_state('caching', 'CACHE: CACHING…');
+    else if (s === 5) set_cache_state('empty', 'CACHE: OBSOLETE');
+    else set_cache_state('empty', 'CACHE: EMPTY');
   } catch (e) {
     set_cache_state('error', 'CACHE: FAILED');
   }
+}
+
+async function refresh_cache_pill() {
+  if (sw_supported()) {
+    try {
+      const missing = await missing_cached_assets();
+      if (missing.length === 0) set_cache_state('ready', 'CACHE: READY');
+      else if (missing.length === CACHE_REQUIRED.length) set_cache_state('empty', 'CACHE: EMPTY');
+      else set_cache_state('empty', `CACHE: ${missing.length} MISSING`);
+    } catch (e) {
+      set_cache_state('error', 'CACHE: FAILED');
+    }
+    return;
+  }
+  if (appcache_supported()) {
+    appcache_pill();
+    return;
+  }
+  set_cache_state('unsupported', 'CACHE: N/A');
 }
 
 function init_cache_status() {
@@ -174,8 +223,35 @@ function init_cache_status() {
     window.addEventListener('online', update_net_state);
     window.addEventListener('offline', update_net_state);
   } catch (ignore) {}
-  if (!sw_supported()) set_cache_state('unsupported', 'CACHE: N/A');
-  else set_cache_state('checking', 'CACHE: CHECKING…');
+  if (sw_supported()) {
+    set_cache_state('checking', 'CACHE: CHECKING…');
+    return;
+  }
+  if (appcache_supported()) {
+    const cache = window.applicationCache;
+    const on = (name, fn) => { try { cache.addEventListener(name, fn, false); } catch (e) {} };
+    on('checking', () => { appcache_failed = false; set_cache_state('caching', 'CACHE: CHECKING…'); });
+    on('downloading', () => { appcache_failed = false; set_cache_state('caching', 'CACHE: CACHING…'); });
+    on('progress', (ev) => {
+      try {
+        if (ev && ev.total > 0) {
+          set_cache_state('caching', `CACHE: ${Math.min(99, Math.round(ev.loaded * 100 / ev.total))}%`);
+        }
+      } catch (e) {}
+    });
+    on('cached', () => { appcache_failed = false; set_cache_state('ready', 'CACHE: READY'); });
+    on('noupdate', () => { appcache_failed = false; set_cache_state('ready', 'CACHE: READY'); });
+    on('updateready', () => {
+      appcache_failed = false;
+      try { if (cache.status === cache.UPDATEREADY) cache.swapCache(); } catch (e) {}
+      set_cache_state('ready', 'CACHE: READY');
+    });
+    on('error', () => { appcache_failed = true; set_cache_state('error', 'CACHE: FAILED'); });
+    on('obsolete', () => { appcache_failed = true; set_cache_state('empty', 'CACHE: OBSOLETE'); });
+    appcache_pill();
+    return;
+  }
+  set_cache_state('unsupported', 'CACHE: N/A');
 }
 
 function delay_value(ms) {
@@ -226,7 +302,7 @@ function set_mode_ui(mode, locked) {
     const on = m === mode;
     btn.classList.toggle('is-active', on);
     btn.setAttribute('aria-pressed', on ? 'true' : 'false');
-    btn.disabled = !!locked || (m === 'offline' && !sw_supported());
+    btn.disabled = !!locked || (m === 'offline' && !offline_supported());
   }
 }
 
@@ -279,19 +355,140 @@ async function prepare_online_mode() {
       if (worker) await sw_request(worker, { type: 'SET_MODE', mode: 'online' }, 2500);
     } catch (e) {}
     await refresh_cache_pill();
+  } else if (appcache_supported()) {
+    cache_log('[+]', 'Cache: using browser AppCache (service workers unavailable).');
+    await refresh_cache_pill();
   } else {
     set_cache_state('unsupported', 'CACHE: N/A');
   }
   return true;
 }
 
+// Wait for the legacy AppCache manifest to finish downloading (PS5 path).
+function wait_for_appcache() {
+  return new Promise((resolve) => {
+    let cache;
+    try { cache = window.applicationCache; } catch (e) { resolve({ ok: false, reason: 'no-appcache' }); return; }
+    if (!cache) { resolve({ ok: false, reason: 'no-appcache' }); return; }
+
+    const attr = document.documentElement.getAttribute('manifest');
+    if (!attr) {
+      try { document.documentElement.setAttribute('manifest', 'cache.appcache'); } catch (e) {}
+      resolve({ ok: false, reason: 'no-manifest-attribute' });
+      return;
+    }
+
+    let done = false;
+    let downloading = false;
+    let poll = null;
+    let timer = null;
+    const listeners = [];
+    const on = (name, fn) => { try { cache.addEventListener(name, fn, false); listeners.push([name, fn]); } catch (e) {} };
+    const finish = (result) => {
+      if (done) return;
+      done = true;
+      if (poll) clearInterval(poll);
+      if (timer) clearTimeout(timer);
+      for (const [name, fn] of listeners) {
+        try { cache.removeEventListener(name, fn, false); } catch (e) {}
+      }
+      resolve(result);
+    };
+    const swapIfNeeded = () => {
+      try { if (cache.status === cache.UPDATEREADY) cache.swapCache(); } catch (e) {}
+    };
+    const mark_ready = (reason) => { swapIfNeeded(); finish({ ok: true, reason }); };
+
+    on('downloading', () => { downloading = true; });
+    on('cached', () => mark_ready('cached'));
+    on('noupdate', () => mark_ready('noupdate'));
+    on('updateready', () => mark_ready('updateready'));
+    on('error', () => finish({
+      ok: false,
+      reason: downloading ? 'download-failed' : 'manifest-check-failed',
+    }));
+    on('obsolete', () => finish({ ok: false, reason: 'obsolete' }));
+
+    // Already complete (e.g. the page was cached on an earlier visit).
+    if (appcache_status_ready(cache)) { mark_ready('already-cached'); return; }
+
+    // Also poll the status in case the relevant event fired before listeners
+    // were attached (main.js is injected at the end of <body>).
+    let ticks = 0;
+    poll = setInterval(() => {
+      ticks++;
+      try {
+        if (appcache_status_ready(cache)) { mark_ready('polled-ready'); return; }
+        if (cache.status === 2 || cache.status === 3) downloading = true;
+        else if (cache.status === 4) { mark_ready('polled-updateready'); return; }
+      } catch (e) {}
+      if (ticks > 240) finish({ ok: false, reason: 'timeout' });
+    }, 500);
+    timer = setTimeout(() => finish({ ok: false, reason: 'timeout' }), 120000);
+  });
+}
+
+async function prepare_offline_appcache() {
+  try {
+    const cache = window.applicationCache;
+    const had_complete = !appcache_failed && appcache_status_ready(cache);
+    if (had_complete) {
+      set_cache_state('ready', 'CACHE: READY');
+      cache_log('[+]', 'Cache: existing AppCache copy found — running from cache.');
+      set_status('Mode: offline');
+      return true;
+    }
+    cache_log('[+]', 'Mode: offline — caching site to browser AppCache…');
+    set_cache_state('caching', 'CACHE: CACHING…');
+    set_status('Caching site…');
+
+    if (!document.documentElement.getAttribute('manifest')) {
+      set_cache_state('error', 'CACHE: NO MANIFEST');
+      cache_log('[!]', 'Cache: page has no manifest attribute — AppCache cannot start.');
+      set_status('Cache failed');
+      return false;
+    }
+
+    const result = await wait_for_appcache();
+    if (result.ok) {
+      appcache_failed = false;
+      set_cache_state('ready', 'CACHE: READY');
+      cache_log('[+]', `✓ Cache: site cached in AppCache (${result.reason}) — running offline jailbreak.`);
+      set_status('Mode: offline');
+      return true;
+    }
+
+    appcache_failed = true;
+    const reason = result.reason || 'unknown';
+    set_cache_state('error', 'CACHE: ' + (reason === 'timeout' ? 'TIMEOUT' : 'FAILED'));
+    const hints = {
+      'no-appcache': 'AppCache is not available in this browser.',
+      'no-manifest-attribute': 'the page is missing manifest="cache.appcache".',
+      'download-failed': 'downloading the cached files failed.',
+      'manifest-check-failed': 'the manifest could not be checked.',
+      'obsolete': 'the manifest was superseded — reload the page to retry.',
+      'timeout': 'timed out waiting for the cache to finish.',
+    };
+    cache_log('[!]', `Cache: AppCache failed (${reason}): ${hints[reason] || 'unknown error'}.`);
+    set_status(reason === 'timeout' ? 'Cache timeout' : 'Cache failed');
+    return false;
+  } catch (e) {
+    set_cache_state('error', 'CACHE: FAILED');
+    cache_log('[!]', `Cache: AppCache setup failed (${e && e.message ? e.message : e}).`);
+    set_status('Cache failed');
+    return false;
+  }
+}
+
 async function prepare_offline_mode() {
-  if (!sw_supported()) {
+  if (!offline_supported()) {
     set_cache_state('unsupported', 'CACHE: N/A');
-    cache_log('[!]', 'Cache: service workers are not supported — offline mode unavailable.');
+    cache_log('[!]', 'Cache: offline storage is not supported — offline mode unavailable.');
     set_status('Offline unavailable');
     return false;
   }
+  // PS5: no Service Worker/Cache Storage, but AppCache works.
+  if (!sw_supported() && appcache_supported()) return prepare_offline_appcache();
   const timeout = delay_value;
   try {
     // If a complete cache already exists, just run the jailbreak from it.
@@ -380,6 +577,7 @@ async function prepare_offline_mode() {
 async function main() {
   init_cache_status();
   await refresh_cache_pill();
+  cache_log('[+]', `Cache APIs: sw=${sw_supported()} appcache=${appcache_supported()} idb=${typeof indexedDB !== 'undefined'} ls=${typeof localStorage !== 'undefined'}`);
 
   // Wait for the user to choose how this run loads: online (fresh from the
   // host) or offline (existing cache, otherwise cache the site first).

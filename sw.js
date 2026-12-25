@@ -9,7 +9,7 @@
 // stage fetches elfldr.elf with a raw GET, which is intercepted here too. The
 // chain appends ?v=<timestamp> cache-busting, handled via ignoreSearch.
 
-const CACHE = 'foxgear-v5';
+const CACHE = 'foxgear-v6';
 const SCOPE_URL = new URL('./', self.location).href;
 const SCOPE_PATH = new URL('./', self.location).pathname;
 const INDEX_URL = new URL('index.html', self.location).href;
@@ -19,6 +19,7 @@ const MODE_KEY = new URL('__foxgear_mode__', self.location).href;
 const ASSETS = [
   './',
   './index.html',
+  './cache.appcache',
   './styles.css',
   './logo.jpeg',
   './elfldr.elf',

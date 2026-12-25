@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" manifest="cache.appcache">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -96,7 +96,7 @@
     <script>
       (function () {
         const script = document.createElement('script');
-        script.src = 'src/main.js?v=' + Date.now();
+        script.src = 'src/main.js';
         script.async = false;
         document.body.appendChild(script);
       })();
