@@ -71,6 +71,25 @@ const CACHE_REQUIRED = [
   'src/native/rop.js', 'src/native/call.js', 'src/native/arena.js', 'src/userland.js',
 ];
 
+// Cache gate runs before core.js loads, so buffer its log lines until the
+// console logger exists.
+const cache_log_queue = [];
+function cache_log(prefix, msg) {
+  if (typeof logger !== 'undefined' && logger && logger.console) {
+    logger.log(prefix, msg);
+    return;
+  }
+  cache_log_queue.push([prefix, msg]);
+}
+function flush_cache_log() {
+  try {
+    while (cache_log_queue.length) {
+      const entry = cache_log_queue.shift();
+      logger.log(entry[0], entry[1]);
+    }
+  } catch (ignore) {}
+}
+
 function set_cache_state(state, text) {
   try {
     const el = document.getElementById('cache-status');
@@ -117,14 +136,14 @@ async function missing_cached_assets() {
 async function wait_for_cache() {
   if (typeof navigator === 'undefined' || !('serviceWorker' in navigator) || typeof caches === 'undefined') {
     set_cache_state('unsupported', 'CACHE: N/A');
-    logger.log('[!]', 'Cache: service workers not supported — running without offline cache.');
+    cache_log('[!]', 'Cache: service workers not supported — running without offline cache.');
     return false;
   }
   const timeout = (ms) => new Promise((resolve) => setTimeout(() => resolve(null), ms));
   try {
     set_status('Caching site…');
     set_cache_state('caching', 'CACHE: CACHING…');
-    logger.info('Cache: preparing offline copy of the site…');
+    cache_log('[+]', 'Cache: preparing offline copy of the site…');
 
     const reg = await Promise.race([
       window.__sw_registration || navigator.serviceWorker.register('sw.js').catch(() => null),
@@ -132,7 +151,7 @@ async function wait_for_cache() {
     ]);
     if (!reg) {
       set_cache_state('unsupported', 'CACHE: UNAVAILABLE');
-      logger.log('[!]', 'Cache: service worker registration failed — continuing online-only.');
+      cache_log('[!]', 'Cache: service worker registration failed — continuing online-only.');
       set_status('Running');
       return false;
     }
@@ -140,7 +159,7 @@ async function wait_for_cache() {
     const ready = await Promise.race([navigator.serviceWorker.ready, timeout(30000)]);
     if (!ready) {
       set_cache_state('error', 'CACHE: TIMEOUT');
-      logger.log('[!]', 'Cache: timed out precaching — continuing anyway.');
+      cache_log('[!]', 'Cache: timed out precaching — continuing anyway.');
       set_status('Running');
       return false;
     }
@@ -148,17 +167,17 @@ async function wait_for_cache() {
     const missing = await missing_cached_assets();
     if (missing.length === 0) {
       set_cache_state('ready', 'CACHE: READY');
-      logger.info('✓ Cache: site cached — offline jailbreak ready.');
+      cache_log('[+]', '✓ Cache: site cached — offline jailbreak ready.');
       set_status('Running');
       return true;
     }
     set_cache_state('error', `CACHE: ${missing.length} MISSING`);
-    logger.log('[!]', `Cache: missing ${missing.length} asset(s) (${missing.slice(0, 3).join(', ')}) — continuing anyway.`);
+    cache_log('[!]', `Cache: missing ${missing.length} asset(s) (${missing.slice(0, 3).join(', ')}) — continuing anyway.`);
     set_status('Running');
     return false;
   } catch (e) {
     set_cache_state('error', 'CACHE: FAILED');
-    logger.log('[!]', `Cache: precache failed (${e && e.message ? e.message : e}) — continuing anyway.`);
+    cache_log('[!]', `Cache: precache failed (${e && e.message ? e.message : e}) — continuing anyway.`);
     set_status('Running');
     return false;
   }
@@ -167,10 +186,14 @@ async function wait_for_cache() {
 
 //#region Bootstrap
 async function main() {
-  await load_script('src/core.js');
-  logger.init();
+  // Cache-first: wait for the precache to be ready before loading ANY exploit
+  // script (including core.js), so the chain always runs from the cached copy.
   init_cache_status();
   await wait_for_cache();
+
+  await load_script('src/core.js');
+  logger.init();
+  flush_cache_log();
 
   version.init();
 
