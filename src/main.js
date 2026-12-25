@@ -750,8 +750,9 @@ const PLDMGR_FILE = 'pldmgr.elf';
 const PLDMGR_MENU_PORT = 8084; // MENU_PORT in pldmgr/include/pldmgr.h
 
 // Same candidate/ELF-magic check as the boot scripts' elfldr.elf fetch, so a
-// 404 HTML fallback page is never handed to elfldr as a payload.
-function pldmgr_elf_url() {
+// 404 HTML fallback page is never handed to elfldr as a payload. Returns both
+// the URL and the raw bytes (the bytes come from AppCache when offline).
+function pldmgr_elf_data() {
   const pageDir = window.location.href.split(/[?#]/)[0].replace(/\/[^/]*$/, '/');
   const candidates = [...new Set([
     pageDir + PLDMGR_FILE,
@@ -768,7 +769,12 @@ function pldmgr_elf_url() {
       if (text.length > 0x1000 && text.charCodeAt(0) === 0x7f &&
           text.charCodeAt(1) === 0x45 && text.charCodeAt(2) === 0x4c &&
           text.charCodeAt(3) === 0x46) {
-        return url;
+        const bytes = new Uint8Array(text.length);
+        for (let i = 0; i < text.length; i++) {
+          const c = text.charCodeAt(i);
+          bytes[i] = c >= 0xF780 ? (c - 0xF780 + 0x80) : (c & 0xff);
+        }
+        return { url, bytes };
       }
     } catch (ignore) {}
   }
@@ -813,10 +819,35 @@ function on_payload_manager_sent(how) {
 }
 
 async function launch_payload_manager() {
-  const payloadUrl = pldmgr_elf_url();
-  if (!payloadUrl) {
+  const payload = pldmgr_elf_data();
+  if (!payload) {
     logger.log('[!]', 'Payload Manager: pldmgr.elf was not found at the site root — load it manually.');
     return;
+  }
+  const payloadUrl = payload.url;
+
+  // Offline-safe path (no host server / no browser network needed): push the
+  // cached pldmgr.elf bytes straight to elfldr's loopback socket through the
+  // native syscall layer. elfldr accepts a raw ELF stream on port 9021 (the
+  // same protocol as payload_sender.py). Works after jailbreak even when the
+  // site was served from AppCache with the Mac server unreachable.
+  if (typeof send_network_stream === 'function') {
+    const native_deadline = Date.now() + 6000;
+    let native_error = 'no response';
+    while (Date.now() < native_deadline) {
+      try {
+        send_network_stream('127.0.0.1', ELFLDR_PORT, payload.bytes, 0x4000);
+        logger.info(`Payload Manager: sent pldmgr.elf directly to elfldr via native loopback (${payload.bytes.length} bytes)`);
+        logger.info(`Payload Manager dashboard: http://127.0.0.1:${PLDMGR_MENU_PORT}`);
+        set_status('Jailbroken \u00b7 Payload Manager');
+        show_pldmgr_link(false);
+        return;
+      } catch (e) {
+        native_error = e && e.message ? e.message : String(e);
+        await new Promise((resolve) => setTimeout(resolve, 300));
+      }
+    }
+    logger.log('[!]', `Payload Manager: native loopback upload failed (${native_error}); trying loopback XHR.`);
   }
 
   // First try a loopback XHR (elfldr answers GET /?uri= with 200 + CORS *).

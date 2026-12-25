@@ -392,4 +392,70 @@ function send_network(ip_address, port, sock_type, buffer) {
     arena_release(mark);
   }
 }
+
+// Stream a large payload to a TCP endpoint directly through the native syscall
+// layer, in arena-sized chunks. Used post-jailbreak to hand pldmgr.elf to
+// elfldr on 127.0.0.1:9021 without needing the browser network stack or the
+// host /pldmgr-autoload relay (works when the site is served from AppCache and
+// the host server is unreachable).
+function send_network_stream(ip_address, port, buffer, chunk_size) {
+  const parts = String(ip_address).split('.');
+  if (parts.length !== 4) throw new Error('invalid IPv4 address: ' + ip_address);
+  const octets = parts.map((part) => {
+    if (!/^\d{1,3}$/.test(part)) throw new Error('invalid IPv4 address: ' + ip_address);
+    const value = Number(part);
+    if (value > 255) throw new Error('invalid IPv4 address: ' + ip_address);
+    return value;
+  });
+
+  const port_number = to_number(port);
+  if (!Number.isInteger(port_number) || port_number < 0 || port_number > 65535) throw new RangeError('invalid port');
+
+  let bytes;
+  if (buffer instanceof ArrayBuffer) bytes = new Uint8Array(buffer);
+  else if (ArrayBuffer.isView(buffer)) bytes = new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+  else if (typeof buffer === 'string') bytes = new TextEncoder().encode(buffer);
+  else throw new TypeError('buffer must be a string, ArrayBuffer or TypedArray');
+
+  const chunk = Math.max(1024, Math.min(to_number(chunk_size || 0x4000), 0x8000));
+  const mark = arena_mark();
+  try {
+    const sockaddr = malloc(16);
+    write64(sockaddr, 0);
+    write64(sockaddr + 8, 0);
+    write8(sockaddr, 16); // sin_len
+    write8(sockaddr + 1, AF_INET);
+    write16(sockaddr + 2, ((port_number & 0xff) << 8) | ((port_number >> 8) & 0xff));
+    write32(sockaddr + 4, (octets[0] | (octets[1] << 8) | (octets[2] << 16) | (octets[3] << 24)) >>> 0);
+
+    const fd = native_syscall(SYSCALL.socket, [AF_INET, SOCK_STREAM, 0]);
+    if (fd < 0n) throw new Error('socket failed: ' + to_hex(fd));
+    try {
+      const enable = malloc(4);
+      write32(enable, 1);
+      native_syscall(SYSCALL.setsockopt, [fd, SOL_SOCKET, SO_NOSIGPIPE, enable, 4]);
+
+      const result = native_syscall(SYSCALL.connect, [fd, sockaddr, 16]);
+      if (result < 0n) throw new Error('connect failed: ' + to_hex(result));
+
+      const data = malloc(chunk);
+      let offset = 0;
+      while (offset < bytes.length) {
+        const n = Math.min(chunk, bytes.length - offset);
+        write_buffer(data, bytes.subarray(offset, offset + n));
+        let sent = 0;
+        while (sent < n) {
+          const written = native_syscall(SYSCALL.write, [fd, data + sent, n - sent]);
+          if (written <= 0n) throw new Error('write failed: ' + to_hex(written));
+          sent += Number(written);
+        }
+        offset += n;
+      }
+    } finally {
+      native_syscall(SYSCALL.close, [fd]);
+    }
+  } finally {
+    arena_release(mark);
+  }
+}
 //#endregion
