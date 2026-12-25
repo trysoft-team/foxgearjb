@@ -73,21 +73,48 @@ const CACHE_REQUIRED = [
 ];
 const CACHE_MODE_KEY = 'foxgear_run_mode';
 
-// The mode gate runs before core.js loads, so buffer its log lines until the
-// console logger exists.
+// The mode gate runs before core.js loads. Show its log lines in #console
+// immediately (so failures are visible on the PS5 before the exploit starts),
+// queue them once for beacon capture, and avoid re-rendering them in flush.
 const cache_log_queue = [];
+function cache_dom_log(prefix, msg) {
+  try {
+    const el = document.getElementById('console');
+    if (!el) return false;
+    const line = `${prefix} ${String(msg).replace(/\n/g, `\n${prefix} `)}\n`;
+    if (prefix === '[-]') {
+      const span = document.createElement('span');
+      span.className = 'log-err';
+      span.textContent = line;
+      el.appendChild(span);
+    } else {
+      el.append(line);
+    }
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
 function cache_log(prefix, msg) {
   if (typeof logger !== 'undefined' && logger && logger.console) {
     logger.log(prefix, msg);
     return;
   }
-  cache_log_queue.push([prefix, msg]);
+  const shown = cache_dom_log(prefix, msg);
+  cache_log_queue.push({ prefix, msg, shown });
 }
 function flush_cache_log() {
   try {
     while (cache_log_queue.length) {
       const entry = cache_log_queue.shift();
-      logger.log(entry[0], entry[1]);
+      if (entry.shown) {
+        // Already rendered directly; only feed the beacon capture buffer.
+        if (CONSOLE_CAPTURE) {
+          console_lines.push(`${entry.prefix} ${String(entry.msg)}`.replace(/[\r\n]+/g, ' ').slice(0, 400));
+        }
+        continue;
+      }
+      logger.log(entry.prefix, entry.msg);
     }
   } catch (ignore) {}
 }

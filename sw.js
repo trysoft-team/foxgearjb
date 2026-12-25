@@ -9,7 +9,7 @@
 // stage fetches elfldr.elf with a raw GET, which is intercepted here too. The
 // chain appends ?v=<timestamp> cache-busting, handled via ignoreSearch.
 
-const CACHE = 'foxgear-v4';
+const CACHE = 'foxgear-v5';
 const SCOPE_URL = new URL('./', self.location).href;
 const SCOPE_PATH = new URL('./', self.location).pathname;
 const INDEX_URL = new URL('index.html', self.location).href;
@@ -98,9 +98,12 @@ async function ensure_precache() {
 }
 
 self.addEventListener('install', (event) => {
+  // Fill as many assets as possible and still activate: a single transient
+  // failure must not leave offline mode permanently unavailable. The page's
+  // OFFLINE mode runs PRECACHE to fill whatever is still missing.
   event.waitUntil(
-    caches.open(CACHE)
-      .then((cache) => cache.addAll(ASSETS))
+    ensure_precache()
+      .catch(() => null)
       .then(() => self.skipWaiting())
   );
 });
