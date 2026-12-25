@@ -458,4 +458,43 @@ function send_network_stream(ip_address, port, buffer, chunk_size) {
     arena_release(mark);
   }
 }
+
+// Connect-probe a TCP port through the native syscall layer: returns true when
+// something is listening, false on connection refused. Used post-jailbreak to
+// verify pldmgr's dashboard (127.0.0.1:8084) actually came up after elfldr
+// accepted the payload — an HTTP XHR to loopback would be mixed-content
+// blocked from the HTTPS page, so this is the only reliable check.
+function probe_tcp_port(ip_address, port) {
+  const parts = String(ip_address).split('.');
+  if (parts.length !== 4) throw new Error('invalid IPv4 address: ' + ip_address);
+  const octets = parts.map((part) => {
+    const value = Number(part);
+    if (!/^\d{1,3}$/.test(part) || value > 255) throw new Error('invalid IPv4 address: ' + ip_address);
+    return value;
+  });
+  const port_number = to_number(port);
+  if (!Number.isInteger(port_number) || port_number < 0 || port_number > 65535) throw new RangeError('invalid port');
+
+  const mark = arena_mark();
+  let fd = -1n;
+  try {
+    const sockaddr = malloc(16);
+    write64(sockaddr, 0);
+    write64(sockaddr + 8, 0);
+    write8(sockaddr, 16); // sin_len
+    write8(sockaddr + 1, AF_INET);
+    write16(sockaddr + 2, ((port_number & 0xff) << 8) | ((port_number >> 8) & 0xff));
+    write32(sockaddr + 4, (octets[0] | (octets[1] << 8) | (octets[2] << 16) | (octets[3] << 24)) >>> 0);
+
+    fd = native_syscall(SYSCALL.socket, [AF_INET, SOCK_STREAM, 0]);
+    if (fd < 0n) return false;
+    const result = native_syscall(SYSCALL.connect, [fd, sockaddr, 16]);
+    return result === 0n;
+  } finally {
+    if (fd >= 0n) {
+      try { native_syscall(SYSCALL.close, [fd]); } catch (e) {}
+    }
+    arena_release(mark);
+  }
+}
 //#endregion

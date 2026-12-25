@@ -1002,6 +1002,11 @@ function pldmgr_elf_data() {
           const c = text.charCodeAt(i);
           bytes[i] = c >= 0xF780 ? (c - 0xF780 + 0x80) : (c & 0xff);
         }
+        // Diagnostics: a cache-mangled payload shows up here as a wrong byte
+        // count or non-x86 e_machine before it ever reaches elfldr.
+        const e_type = bytes[16] | (bytes[17] << 8);
+        const e_machine = bytes[18] | (bytes[19] << 8);
+        pldmgr_log(`payload source: ${url} (${bytes.length} bytes, type ${e_type}, machine 0x${e_machine.toString(16)})`);
         return { url, bytes };
       }
     } catch (ignore) {}
@@ -1035,6 +1040,31 @@ function elfldr_get(url, timeout_ms) {
   });
 }
 
+// Post-jailbreak logging: the exploit is over, so beacon each line immediately
+// instead of waiting for the page to unload (which never happens while the
+// user watches the dashboard link). This is what lets the host see the
+// Payload Manager steps live in beacon.log.
+function pldmgr_log(msg) {
+  logger.info(msg);
+  flush_console_capture();
+}
+
+// elfldr spawns pldmgr in its own process; the dashboard needs a moment to
+// bind 127.0.0.1:8084. Probe the port through the native syscall layer
+// (mixed content blocks an XHR to http://127.0.0.1). Bounded to ~10s.
+async function verify_pldmgr_up() {
+  if (typeof probe_tcp_port !== 'function') return null;
+  for (let i = 0; i < 20; i++) {
+    try {
+      if (probe_tcp_port('127.0.0.1', PLDMGR_MENU_PORT)) return true;
+    } catch (e) {
+      return null;
+    }
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  return false;
+}
+
 async function launch_payload_manager() {
   const payload = pldmgr_elf_data();
   if (!payload) {
@@ -1054,17 +1084,25 @@ async function launch_payload_manager() {
     while (Date.now() < native_deadline) {
       try {
         send_network_stream('127.0.0.1', ELFLDR_PORT, payload.bytes, 0x4000);
-        logger.info(`Payload Manager: sent pldmgr.elf directly to elfldr via native loopback (${payload.bytes.length} bytes)`);
-        logger.info(`Payload Manager dashboard: http://127.0.0.1:${PLDMGR_MENU_PORT}`);
+        pldmgr_log(`Payload Manager: sent pldmgr.elf directly to elfldr via native loopback (${payload.bytes.length} bytes)`);
+        const up = await verify_pldmgr_up();
+        if (up === false) {
+          pldmgr_log(`[!] Payload Manager: elfldr took the upload but port ${PLDMGR_MENU_PORT} never answered — the payload may be corrupt (check the byte count above) or it crashed on start.`);
+        } else if (up === true) {
+          pldmgr_log(`Payload Manager: dashboard is up on 127.0.0.1:${PLDMGR_MENU_PORT}.`);
+        }
+        pldmgr_log(`Payload Manager dashboard: http://127.0.0.1:${PLDMGR_MENU_PORT}`);
         set_status('Jailbroken \u00b7 Payload Manager');
         show_pldmgr_link();
         return;
       } catch (e) {
         native_error = e && e.message ? e.message : String(e);
+        pldmgr_log(`[!] Payload Manager: native loopback attempt failed (${native_error}).`);
         await new Promise((resolve) => setTimeout(resolve, 300));
       }
     }
     logger.log('[!]', `Payload Manager: native loopback upload failed (${native_error}); trying host relay.`);
+    flush_console_capture();
   }
 
   // Preferred path when the host server is reachable: the local server's
@@ -1076,7 +1114,14 @@ async function launch_payload_manager() {
   try {
     if (await elfldr_get(relayUrl, 17000)) {
       logger.info(`Payload Manager: sent pldmgr.elf to elfldr via ${relayUrl}`);
+      const up = await verify_pldmgr_up();
+      if (up === false) {
+        pldmgr_log(`[!] Payload Manager: relay accepted but port ${PLDMGR_MENU_PORT} never answered — pldmgr may have failed to start.`);
+      } else if (up === true) {
+        pldmgr_log(`Payload Manager: dashboard is up on 127.0.0.1:${PLDMGR_MENU_PORT}.`);
+      }
       logger.info(`Payload Manager dashboard: http://127.0.0.1:${PLDMGR_MENU_PORT}`);
+      flush_console_capture();
       set_status('Jailbroken \u00b7 Payload Manager');
       show_pldmgr_link();
       return;
@@ -1097,7 +1142,14 @@ async function launch_payload_manager() {
       try {
         if (await elfldr_get(url, 1500)) {
           logger.info(`Payload Manager: sent pldmgr.elf to elfldr at ${host}:${ELFLDR_PORT}`);
+          const up = await verify_pldmgr_up();
+          if (up === false) {
+            pldmgr_log(`[!] Payload Manager: elfldr accepted but port ${PLDMGR_MENU_PORT} never answered — pldmgr may have failed to start.`);
+          } else if (up === true) {
+            pldmgr_log(`Payload Manager: dashboard is up on 127.0.0.1:${PLDMGR_MENU_PORT}.`);
+          }
           logger.info(`Payload Manager dashboard: http://127.0.0.1:${PLDMGR_MENU_PORT}`);
+          flush_console_capture();
           set_status('Jailbroken \u00b7 Payload Manager');
           show_pldmgr_link();
           return;
