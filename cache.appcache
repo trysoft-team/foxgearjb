@@ -1,10 +1,13 @@
 CACHE MANIFEST
-# Fox Gear AppCache v10 (2026-12-25) — bump this comment to update cached files
+# Fox Gear AppCache v14 (2026-12-25) — bump this comment to update cached files
+# Offline entry is offline.html (carries this manifest). online.html is NEVER
+# cached here so online mode always loads fresh. index.html is the no-manifest
+# start selector and is served fresh too.
 # Relative URLs resolve against this manifest, so the same file works at /
 # (local server) and under /foxgearjb/ (GitHub Pages).
 
 CACHE:
-index.html
+offline.html
 styles.css
 logo.jpeg
 elfldr.elf
@@ -39,4 +42,4 @@ NETWORK:
 *
 
 FALLBACK:
-./ index.html
+./ offline.html

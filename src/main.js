@@ -78,9 +78,13 @@ function load_script(src) {
       script.remove();
     }
 
-    // AppCache matches manifest URLs exactly (no query string), so skip the
-    // cache-busting query there; HTTP no-cache + manifest version handles updates.
-    script.src = (src.includes('?') || appcache_supported()) ? src : `${src}?v=${CACHE_TAG}`;
+    // On a page that actually carries the AppCache manifest (offline.html) skip
+    // the cache-busting query so scripts resolve to the exact cached entries. On
+    // a no-manifest page (online.html / the start selector) always cache-bust so
+    // scripts load fresh from the host instead of a stale AppCache left behind by
+    // an earlier offline visit — this is what keeps online mode truly online.
+    const manifest_present = !!(document.documentElement && document.documentElement.getAttribute('manifest'));
+    script.src = (src.includes('?') || manifest_present) ? src : `${src}?v=${CACHE_TAG}`;
     script.onload = () => {
       cleanup();
       resolve();
@@ -554,6 +558,15 @@ function choose_run_mode(force_prompt) {
       if (lab) lab.textContent = mode === 'online' ? 'Mode: online' : 'Mode: offline';
       resolve(mode);
     };
+
+    // A split online.html / offline.html page forces its mode via
+    // window.FOXGEAR_MODE, so the in-page picker is skipped entirely. This keeps
+    // the AppCache manifest off the online page while both pages reuse one chain.
+    let forced_mode = null;
+    try {
+      if (window.FOXGEAR_MODE === 'online' || window.FOXGEAR_MODE === 'offline') forced_mode = window.FOXGEAR_MODE;
+    } catch (e) {}
+    if (forced_mode) { finish(forced_mode); return; }
 
     // Auto-retry reloads reuse the previously chosen mode without asking again.
     if (!force_prompt && is_retry && saved) {

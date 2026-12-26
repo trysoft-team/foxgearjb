@@ -1,26 +1,35 @@
 <!doctype html>
-<html lang="en" manifest="cache.appcache">
+<html lang="en">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="theme-color" content="#0a0806" />
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
-    <title>Fox Gear — PS5 14.00–14.42 FontRanges native bootstrap</title>
+    <title>Fox Gear — choose run mode</title>
     <link rel="stylesheet" href="styles.css" />
-    <script>
-      // Offline cache: register the service worker on first load so it can
-      // precache the chain + ELFs and serve them from cache on later visits.
-      // main.js awaits this promise before running the exploit.
-      if ('serviceWorker' in navigator) {
-        try {
-          window.__sw_registration = navigator.serviceWorker.register('sw.js').catch(function () {
-            return null;
-          });
-        } catch (e) {
-          window.__sw_registration = Promise.resolve(null);
-        }
+    <style>
+      /* Start selector only — keeps online and offline as fully separate pages so
+         the AppCache manifest never loads on the online run. */
+      .start-choices { display: flex; flex-direction: column; gap: 14px; margin-top: 28px; }
+      .start-card {
+        display: flex; flex-direction: column; gap: 6px; text-decoration: none;
+        padding: 18px 20px; border-radius: 14px;
+        border: 1px solid rgba(255, 255, 255, 0.12); background: rgba(255, 255, 255, 0.03);
+        transition: border-color .15s ease, background .15s ease, transform .1s ease;
       }
-    </script>
+      .start-card:hover, .start-card:focus-visible {
+        border-color: rgba(255, 170, 80, 0.7); background: rgba(255, 170, 80, 0.08);
+        transform: translateY(-1px); outline: none;
+      }
+      .start-card .sc-title {
+        font-size: 1.15rem; font-weight: 700; letter-spacing: .04em;
+        display: flex; align-items: center; gap: 10px;
+      }
+      .start-card .sc-desc { font-size: .9rem; opacity: .72; line-height: 1.35; }
+      .sc-online .sc-title { color: #ffc27a; }
+      .sc-offline .sc-title { color: #9fd0ff; }
+      .start-hint { margin-top: 18px; font-size: .78rem; opacity: .5; text-align: center; }
+    </style>
   </head>
   <body>
     <main class="page">
@@ -32,7 +41,7 @@
           <div class="brand-copy">
             <p class="eyebrow"><span class="eyebrow-dot"></span>PS5 · WEBKIT CHAIN</p>
             <h1><span class="word-fox">Fox</span><span class="word-gear">Gear</span></h1>
-            <p class="fw-detect" id="fw-detect" aria-live="polite" hidden>Detecting firmware…</p>
+            <p class="fw-detect" aria-live="polite">Choose how to run the jailbreak</p>
           </div>
         </div>
         <div class="fw-matrix" aria-label="Supported firmware">
@@ -46,63 +55,17 @@
         </div>
       </header>
 
-      <div class="progress" id="progress" role="progressbar" aria-label="Jailbreak progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
-        <div class="progress-track"><div class="progress-fill" id="progress-fill"></div></div>
-        <div class="progress-meta">
-          <span class="progress-label" id="progress-label">Standing by</span>
-          <span class="progress-side">
-            <span class="cache-pill" id="cache-status" data-state="checking" role="status" aria-live="polite">CACHE: CHECKING…</span>
-            <span class="net-pill" id="net-status" data-state="online" role="status" aria-live="polite">ONLINE</span>
-            <span class="progress-pct" id="progress-pct">0%</span>
-          </span>
-        </div>
-      </div>
-
-      <div class="run-mode" id="run-mode" role="group" aria-label="Run mode">
-        <span class="run-mode-label">Run mode</span>
-        <button type="button" class="mode-btn" id="mode-online" data-mode="online" aria-pressed="false">ONLINE</button>
-        <button type="button" class="mode-btn" id="mode-offline" data-mode="offline" aria-pressed="false">OFFLINE · CACHE FIRST</button>
-        <button type="button" class="mode-btn recache-btn" id="recache-btn" title="Clear the offline cache and download every asset again">&#8635; RE-CACHE</button>
-      </div>
-
-      <section class="console" aria-label="Jailbreak logs">
-        <div class="console-header">
-          <div class="console-heading">
-            <span class="console-icon" aria-hidden="true">&gt;_</span>
-            <h2>Logs</h2>
-          </div>
-          <span class="console-status"><span class="status-dot" id="status-dot"></span><span id="status-text">Ready</span></span>
-        </div>
-        <div class="log-output" id="log-output" role="log" aria-live="polite" aria-relevant="additions">
-          <pre id="console"></pre>
-        </div>
-        <div class="console-footer"><span>FOX GEAR · CONSOLE OUTPUT</span><span id="log-count">native bootstrap</span></div>
+      <section class="start-choices" aria-label="Run mode">
+        <a class="start-card sc-online" id="choice-online" href="online.html" data-mode="online">
+          <span class="sc-title">ONLINE</span>
+          <span class="sc-desc">Always loads fresh assets from the host &mdash; no offline cache. Use this when the server is reachable. Recommended for testing.</span>
+        </a>
+        <a class="start-card sc-offline" id="choice-offline" href="offline.html" data-mode="offline">
+          <span class="sc-title">OFFLINE &middot; CACHE FIRST</span>
+          <span class="sc-desc">Caches the whole chain on first visit, then runs from cache with no network. Pin this page to the home screen for offline use.</span>
+        </a>
       </section>
-
+      <p class="start-hint">Pick a mode to begin.</p>
     </main>
-
-    <!-- Completion/status notices float above the page instead of taking part in
-         the fixed-height centered flex layout, so revealing them on success does
-         not reflow or shift the UI. -->
-    <div id="result-dock" class="result-dock" aria-live="polite">
-      <p id="done-note" class="done-note" role="status" hidden></p>
-      <p id="success-banner" class="success-banner" role="status" hidden></p>
-      <p id="pldmgr-link" class="pldmgr-link" role="status" hidden></p>
-      <p id="restart-banner" class="restart-banner" role="alert" hidden>
-        &#9888; Something failed &mdash; please <strong>restart your PS5</strong> and reload this page to try again.
-      </p>
-    </div>
-
-    <!-- Native bootstrap: load the modular src/ chain entry. src/main.js loads
-         src/core.js (the logger that writes to #console above) and the rest of the
-         chain, then runs fontranges_main(). All on-screen output goes through #console. -->
-    <script>
-      (function () {
-        const script = document.createElement('script');
-        script.src = 'src/main.js';
-        script.async = false;
-        document.body.appendChild(script);
-      })();
-    </script>
   </body>
 </html>

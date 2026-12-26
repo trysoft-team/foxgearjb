@@ -9,7 +9,7 @@
 // stage fetches elfldr.elf with a raw GET, which is intercepted here too. The
 // chain appends ?v=<timestamp> cache-busting, handled via ignoreSearch.
 
-const CACHE = 'foxgear-v15';
+const CACHE = 'foxgear-v19';
 const SCOPE_URL = new URL('./', self.location).href;
 const SCOPE_PATH = new URL('./', self.location).pathname;
 const INDEX_URL = new URL('index.html', self.location).href;
@@ -19,6 +19,7 @@ const MODE_KEY = new URL('__foxgear_mode__', self.location).href;
 const ASSETS = [
   './',
   './index.html',
+  './offline.html',
   './cache.appcache',
   './styles.css',
   './logo.jpeg',
@@ -173,29 +174,40 @@ self.addEventListener('fetch', (event) => {
     // (including the /foxgearjb/ scope on GitHub Pages).
     if (req.mode === 'navigate') {
       const path = new URL(req.url).pathname;
-      if (path !== SCOPE_PATH && path !== SCOPE_PATH + 'index.html') {
+      // The split has three navigable pages: the selector (index.html / root),
+      // online.html (always fresh) and offline.html (cache-first). Redirect
+      // anything else to the selector so relative src/... paths keep resolving.
+      const isRoot = (path === SCOPE_PATH || path === SCOPE_PATH + 'index.html');
+      const isOnline = (path === SCOPE_PATH + 'online.html');
+      const isOffline = (path === SCOPE_PATH + 'offline.html');
+      if (!isRoot && !isOnline && !isOffline) {
         return Response.redirect(SCOPE_URL, 302);
       }
-      if (mode === 'online') {
+      // Cache under the actual page URL (root uses the canonical index URL).
+      const pageKey = isRoot ? INDEX_URL : new URL(req.url).href;
+      // online.html always goes to the network; the selector does too in online
+      // mode. offline.html (and the selector in offline mode) is cache-first.
+      const networkFirst = isOnline || (isRoot && mode === 'online');
+      if (networkFirst) {
         try {
           const resp = await fetch(req);
           if (resp && resp.status === 200) {
             const copy = resp.clone();
-            caches.open(CACHE).then((cache) => cache.put(INDEX_URL, copy));
+            caches.open(CACHE).then((cache) => cache.put(pageKey, copy));
           }
           return resp;
         } catch (e) {
-          const hit = await caches.match(INDEX_URL);
+          const hit = await caches.match(pageKey);
           return hit || Response.error();
         }
       }
-      const hit = await caches.match(INDEX_URL);
+      const hit = await caches.match(pageKey);
       if (hit) return hit;
       try {
         const resp = await fetch(req);
         if (resp && resp.status === 200) {
           const copy = resp.clone();
-          caches.open(CACHE).then((cache) => cache.put(INDEX_URL, copy));
+          caches.open(CACHE).then((cache) => cache.put(pageKey, copy));
         }
         return resp;
       } catch (e) {
